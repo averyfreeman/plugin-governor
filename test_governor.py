@@ -236,6 +236,42 @@ class GovernorHarnessInstallTests(unittest.TestCase):
             self.assertEqual(catalog["name"], "local-governor")
             self.assertEqual(catalog["plugins"][0]["source"]["path"], "./demo")
 
+    def test_pi_mcp_detection_checks_command_arguments_and_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = Path(tmp).resolve()
+            (agent_dir / "mcp.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "demo": {
+                                "command": "uv",
+                                "args": ["run", "/old/path"],
+                                "cwd": "/old/path",
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                governor.is_pi_mcp_installed(
+                    agent_dir,
+                    "demo",
+                    command="uv",
+                    args=["run", "/old/path"],
+                    cwd="/old/path",
+                )
+            )
+            self.assertFalse(
+                governor.is_pi_mcp_installed(
+                    agent_dir,
+                    "demo",
+                    command="uv",
+                    args=["run", "/new/path"],
+                    cwd="/new/path",
+                )
+            )
+
     def test_codex_plugin_installed_check_reads_config_toml(self):
         with tempfile.TemporaryDirectory() as tmp:
             codex_home = Path(tmp).resolve()

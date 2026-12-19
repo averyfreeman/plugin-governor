@@ -523,7 +523,14 @@ def is_pi_package_installed(agent_dir: Path, package_dir: Path) -> bool:
     return False
 
 
-def is_pi_mcp_installed(agent_dir: Path, server_name: str) -> bool:
+def is_pi_mcp_installed(
+    agent_dir: Path,
+    server_name: str,
+    *,
+    command: str | None = None,
+    args: list[str] | None = None,
+    cwd: str | None = None,
+) -> bool:
     mcp_path = agent_dir / "mcp.json"
     if not mcp_path.is_file():
         return False
@@ -531,7 +538,16 @@ def is_pi_mcp_installed(agent_dir: Path, server_name: str) -> bool:
         data = json.loads(mcp_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return False
-    return server_name in data.get("mcpServers", {})
+    entry = data.get("mcpServers", {}).get(server_name)
+    if not isinstance(entry, dict):
+        return False
+    if command is not None and entry.get("command") != command:
+        return False
+    if args is not None and entry.get("args") != args:
+        return False
+    if cwd is not None and entry.get("cwd") != cwd:
+        return False
+    return True
 
 
 def codex_catalog_document(config: dict[str, Any]) -> dict[str, Any]:
@@ -638,9 +654,15 @@ def install_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
             pi_mcp = plugin.get("pi_mcp")
             if pi_mcp:
                 server_name = pi_mcp["name"]
-                if not is_pi_mcp_installed(agent_dir, server_name):
-                    cwd_arg = expand_plugin_vars([pi_mcp.get("cwd", "${PLUGIN_ROOT}")], pkg)[0]
-                    cmd_args = expand_plugin_vars(pi_mcp.get("args", []), pkg)
+                cwd_arg = expand_plugin_vars([pi_mcp.get("cwd", "${PLUGIN_ROOT}")], pkg)[0]
+                cmd_args = expand_plugin_vars(pi_mcp.get("args", []), pkg)
+                if not is_pi_mcp_installed(
+                    agent_dir,
+                    server_name,
+                    command=pi_mcp["command"],
+                    args=cmd_args,
+                    cwd=cwd_arg,
+                ):
                     argv = [cli, "mcp", "add", server_name, "--cwd", cwd_arg, "--", pi_mcp["command"], *cmd_args]
                     run_command(argv, plugins_root, check=True)
                     actions.append(f"{plugin['id']}: registered mcp {server_name}")
