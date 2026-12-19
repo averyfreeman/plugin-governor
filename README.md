@@ -25,6 +25,20 @@ Running multiple AI coding harnesses on the same workstation usually devolves in
 3. **Submodule awareness:** `governor status` inspects `.gitmodules` and compares recorded commits against upstream remote `HEAD`; `governor sync --update-submodules` fast-forwards tracked submodules on demand.
 4. **Safe symlinks & idempotent installs:** `governor link` creates or repairs symlinks across harnesses (refusing to clobber non-symlink directories unless `--force` is passed) and retires obsolete link names cleanly.
 
+## How Skills Are Managed
+
+Governor does not duplicate or merge individual `SKILL.md` files. It keeps one canonical copy inside each plugin checkout under `$HOME/.agents/plugins/<directory>/.../skills/` and exposes the whole plugin package to each harness:
+
+| Harness | Where skills are discovered |
+| :--- | :--- |
+| **Hermes** | `~/.hermes/plugins/<id>` is a symlink to the plugin package; Hermes reads the package manifest's `skills` directory (for example `./skills/`). |
+| **Pi Coder** | `pi install <package>` records the local package path in `~/.pi/agent/settings.json`; `package.json` `pi.skills` points Pi at the package's `./skills` directory. |
+| **Codex** | `codex plugin add <id>@<marketplace>` copies a versioned package snapshot into `~/.codex/plugins/cache/<marketplace>/<id>/<version>/`, including its `skills/` tree. |
+| **Antigravity CLI (`agy`)** | `~/.gemini/config/plugins/<id>` is a symlink to the plugin package; `agy` reads the package manifest's skills. |
+| **Antigravity IDE (optional)** | With `[harnesses.antigravity_ide] enabled = true` and `mode = "skill-symlink"`, Governor creates one symlink per skill folder in `~/.gemini/antigravity/skills/<plugin-id>--<skill-folder>`. Disabled by default. |
+
+Skills are managed per plugin, not per individual skill: `[[plugins]].harnesses` selects which harnesses receive each plugin, and all skills declared by that plugin's manifest are exposed together. Obsolete links listed in `remove_obsolete_links` are removed automatically when they are symlinks; pass `governor link --force` to remove legacy non-symlink directories too.
+
 ## Quick Start
 
 ```bash
