@@ -1,5 +1,7 @@
 # Governor (`plugin-governor`)
 
+![Governor hero](assets/hero.png)
+
 Centralized multi-harness plugin, symlink, and Git submodule manager for locally developed coding-agent plugins.
 
 Governor keeps one canonical Git checkout of every plugin under `$HOME/.agents/plugins/` and wires each configured coding harness cleanly using its native discovery mechanism. Zero third-party Python dependencies (Python 3.11+ standard library only).
