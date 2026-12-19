@@ -251,6 +251,42 @@ class GovernorHarnessInstallTests(unittest.TestCase):
         self.assertTrue(governor.parse_hermes_enabled(sample, "spec-bbq"))
         self.assertFalse(governor.parse_hermes_enabled(sample, "spit-roast"))
         self.assertFalse(governor.parse_hermes_enabled(sample, "unknown"))
+        actual = (
+            "enabled      user     0.3.0    linkedin-manager\n"
+            "enabled      git      0.7.0    spec-bbq\n"
+            "not enabled  user     0.4.0    task-runner\n"
+        )
+        self.assertTrue(governor.parse_hermes_enabled(actual, "linkedin-manager"))
+        self.assertTrue(governor.parse_hermes_enabled(actual, "spec-bbq"))
+        self.assertFalse(governor.parse_hermes_enabled(actual, "task-runner"))
+
+    def test_codex_plugin_installed_check_requires_cached_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_home = Path(tmp).resolve()
+            (codex_home / "config.toml").write_text(
+                '[plugins."spec-bbq@local-governor"]\nenabled = true\n',
+                encoding="utf-8",
+            )
+            cache = codex_home / "plugins" / "cache" / "local-governor" / "spec-bbq" / "0.7.0"
+            cache.mkdir(parents=True)
+            self.assertTrue(
+                governor.is_codex_plugin_installed(
+                    codex_home,
+                    "spec-bbq@local-governor",
+                    plugin_id="spec-bbq",
+                    marketplace="local-governor",
+                    version="0.7.0",
+                )
+            )
+            self.assertFalse(
+                governor.is_codex_plugin_installed(
+                    codex_home,
+                    "spec-bbq@local-governor",
+                    plugin_id="spec-bbq",
+                    marketplace="local-governor",
+                    version="0.8.0",
+                )
+            )
 
     def test_expand_plugin_vars_substitutes_plugin_root(self):
         pkg = Path("/Users/demo/.agents/plugins/spec-bbq")

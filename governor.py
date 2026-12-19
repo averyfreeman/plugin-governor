@@ -488,8 +488,13 @@ def expand_plugin_vars(items: list[str], package_dir: Path) -> list[str]:
 def parse_hermes_enabled(plain_output: str, plugin_id: str) -> bool:
     for line in plain_output.splitlines():
         cols = line.strip().split()
+        if not cols:
+            continue
         if len(cols) >= 2 and cols[0] == plugin_id:
             return cols[1].lower() == "enabled"
+        if cols[-1] == plugin_id:
+            status = " ".join(cols[:-1]).lower()
+            return status.startswith("enabled")
     return False
 
 
@@ -565,7 +570,14 @@ def write_codex_catalog(config: dict[str, Any]) -> Path:
     return target
 
 
-def is_codex_plugin_installed(codex_home: Path, selector: str) -> bool:
+def is_codex_plugin_installed(
+    codex_home: Path,
+    selector: str,
+    *,
+    plugin_id: str | None = None,
+    marketplace: str | None = None,
+    version: str | None = None,
+) -> bool:
     config_path = codex_home / "config.toml"
     if not config_path.is_file():
         return False
@@ -573,7 +585,12 @@ def is_codex_plugin_installed(codex_home: Path, selector: str) -> bool:
         data = tomllib.loads(config_path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError:
         return False
-    return bool(data.get("plugins", {}).get(selector, {}).get("enabled", False))
+    if not data.get("plugins", {}).get(selector, {}).get("enabled", False):
+        return False
+    if plugin_id and marketplace and version:
+        cache_dir = codex_home / "plugins" / "cache" / marketplace / plugin_id / version
+        return cache_dir.is_dir()
+    return True
 
 
 def install_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
@@ -599,7 +616,7 @@ def install_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
             if parse_hermes_enabled(listed, plugin["id"]):
                 actions.append(f"{plugin['id']}: enabled")
             else:
-                run_command([cli, "plugins", "enable", plugin["id"]], plugins_root, check=False)
+                run_command([cli, "plugins", "enable", plugin["id"]], plugins_root, check=True)
                 actions.append(f"{plugin['id']}: enabled now")
         summary["hermes"] = actions
 
@@ -614,7 +631,7 @@ def install_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
                 continue
             pkg = package_directory(plugin, plugins_root)
             if not is_pi_package_installed(agent_dir, pkg):
-                run_command([cli, "install", str(pkg)], plugins_root, check=False)
+                run_command([cli, "install", str(pkg)], plugins_root, check=True)
                 actions.append(f"{plugin['id']}: installed package")
             else:
                 actions.append(f"{plugin['id']}: package ok")
@@ -625,7 +642,7 @@ def install_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
                     cwd_arg = expand_plugin_vars([pi_mcp.get("cwd", "${PLUGIN_ROOT}")], pkg)[0]
                     cmd_args = expand_plugin_vars(pi_mcp.get("args", []), pkg)
                     argv = [cli, "mcp", "add", server_name, "--cwd", cwd_arg, "--", pi_mcp["command"], *cmd_args]
-                    run_command(argv, plugins_root, check=False)
+                    run_command(argv, plugins_root, check=True)
                     actions.append(f"{plugin['id']}: registered mcp {server_name}")
         summary["pi"] = actions
 
@@ -636,16 +653,24 @@ def install_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
         codex_home = expand_path(codex_cfg.get("codex_home", "$HOME/.codex"))
         marketplace = codex_cfg.get("marketplace_name", "local-governor")
         write_codex_catalog(config)
-        run_command([cli, "plugin", "marketplace", "add", str(plugins_root)], plugins_root, check=False, timeout=120)
+        run_command([cli, "plugin", "marketplace", "add", str(plugins_root)], plugins_root, check=True, timeout=120)
         actions = []
         for plugin in config.get("plugins", []):
             if "codex" not in plugin.get("harnesses", []):
                 continue
+            pkg = package_directory(plugin, plugins_root)
+            version = str(read_plugin_manifest(pkg).get("version", ""))
             selector = f"{plugin['id']}@{marketplace}"
-            if is_codex_plugin_installed(codex_home, selector):
+            if is_codex_plugin_installed(
+                codex_home,
+                selector,
+                plugin_id=plugin["id"],
+                marketplace=marketplace,
+                version=version,
+            ):
                 actions.append(f"{selector}: installed")
             else:
-                run_command([cli, "plugin", "add", selector], plugins_root, check=False, timeout=180)
+                run_command([cli, "plugin", "add", selector], plugins_root, check=True, timeout=180)
                 actions.append(f"{selector}: added")
         summary["codex"] = actions
 
@@ -666,7 +691,7 @@ def install_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
             if plugin["id"] in enabled_ids:
                 actions.append(f"{plugin['id']}: enabled")
             else:
-                run_command([cli, "plugin", "enable", plugin["id"]], plugins_root, check=False)
+                run_command([cli, "plugin", "enable", plugin["id"]], plugins_root, check=True)
                 actions.append(f"{plugin['id']}: enabled now")
         summary["antigravity_cli"] = actions
 
