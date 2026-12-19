@@ -1,0 +1,53 @@
+# Governor configuration example
+# Copy to `governor.toml` (gitignored) and customize for your plugins and harnesses.
+
+schema_version = 2
+plugins_root = "$HOME/.agents/plugins"
+allowed_git_prefixes = ["https://github.com/"]
+
+[harnesses.hermes]
+enabled = true
+plugins_dir = "$HOME/.hermes/plugins"
+cli = "hermes"
+mode = "symlink"
+remove_obsolete_links = []
+
+[harnesses.pi]
+enabled = true
+agent_dir = "$HOME/.pi/agent"
+cli = "pi"
+mode = "local-package"
+
+[harnesses.codex]
+enabled = true
+codex_home = "$HOME/.codex"
+cli = "codex"
+mode = "marketplace"
+marketplace_name = "local-governor"
+marketplace_display_name = "Local Plugins (Governor)"
+
+[harnesses.antigravity_cli]
+enabled = true
+plugins_dir = "$HOME/.gemini/config/plugins"
+cli = "agy"
+mode = "symlink"
+remove_obsolete_links = []
+
+[harnesses.antigravity_ide]
+enabled = false
+skills_dir = "$HOME/.gemini/antigravity/skills"
+mode = "skill-symlink"
+
+[[plugins]]
+id = "example-plugin"
+display_name = "Example Plugin"
+repository = "https://github.com/your-org/example-plugin.git"
+directory = "example-plugin"
+package_path = "."
+category = "Developer Tools"
+harnesses = ["hermes", "pi", "codex", "antigravity_cli"]
+check_submodules = true
+runtime_commands = []
+required_files = []
+generated_paths = []
+verify_commands = []
