@@ -74,7 +74,8 @@ See [`governor.example.toml`](governor.example.toml) for the full schema:
 - `plugins_root`: Canonical directory for plugin checkouts (default `"$HOME/.agents/plugins"`).
 - `allowed_git_prefixes`: Optional allowlist of repository URL prefixes (e.g. `["https://github.com/"]`).
 - `[harnesses.<name>]`: Per-harness `enabled`, target directory, CLI name, `mode` (`"symlink"`, `"local-package"`, `"marketplace"`, `"skill-symlink"`), and optional `remove_obsolete_links`.
-- `[[plugins]]`: Plugin `id`, `display_name`, `repository`, `directory`, `package_path`, `harnesses`, `check_submodules`, `verify_commands`, optional `[plugins.pnpm]`, and optional `[plugins.pi_mcp]`.
+- `[[plugins]]`: Plugin `id`, `display_name`, `repository`, `directory`, `package_path`, `harnesses`, `check_submodules`, `verify_commands`, optional `[plugins.submodule_policy]`, optional `[plugins.pnpm]`, and optional `[plugins.pi_mcp]`.
+- `[plugins.submodule_policy]`: Optional per-submodule policy map. Use `"skip"` for intentionally pinned modules, or a tag, branch, or 40-character commit SHA to compare against that reference. `--update-submodules` leaves pinned modules untouched.
 
 ## Testing
 

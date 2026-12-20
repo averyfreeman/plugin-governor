@@ -51,3 +51,9 @@ runtime_commands = []
 required_files = []
 generated_paths = []
 verify_commands = []
+
+# Optional per-submodule policy map. Use "skip" for intentionally frozen modules,
+# or a tag, branch, or 40-character commit SHA to compare against that reference.
+# Pinned entries are left untouched by --update-submodules.
+# [plugins.submodule_policy]
+# "upstream/some-module" = "v1.2.3"

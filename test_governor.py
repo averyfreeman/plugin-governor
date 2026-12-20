@@ -187,6 +187,28 @@ class GovernorSubmoduleTests(unittest.TestCase):
         self.assertEqual(len(drift), 1)
         self.assertEqual(drift[0]["path"], "upstream/spec-kit-official")
 
+    def test_submodule_expectation_handles_skip_and_ref(self):
+        plugin = {
+            "submodule_policy": {
+                "upstream/one": "skip",
+                "upstream/two": "v1.5.1",
+            }
+        }
+        self.assertIsNone(governor.submodule_expectation(plugin, "upstream/one"))
+        self.assertEqual(governor.submodule_expectation(plugin, "upstream/two"), "v1.5.1")
+        self.assertEqual(governor.submodule_expectation(plugin, "upstream/three"), "HEAD")
+
+    def test_resolve_remote_ref_prefers_peeled_tag(self):
+        with mock.patch.object(governor, "git_output") as git_output:
+            git_output.side_effect = [
+                "",
+                "76b80b5f439b7413978c2b28c752a09f92918b3e\trefs/tags/v1.5.1^{}\n",
+            ]
+            self.assertEqual(
+                governor.resolve_remote_ref(Path("/tmp"), "v1.5.1"),
+                "76b80b5f439b7413978c2b28c752a09f92918b3e",
+            )
+
 
 class GovernorHarnessInstallTests(unittest.TestCase):
     def test_pi_package_detection_resolves_paths(self):

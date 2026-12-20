@@ -154,11 +154,40 @@ def compute_submodule_drift(entries: list[dict[str, str]]) -> list[dict[str, str
     return [item for item in entries if item.get("recorded") != item.get("remote")]
 
 
-def check_submodule_updates(repo: Path) -> list[dict[str, str]]:
+def submodule_expectation(plugin: dict[str, Any], sub_path: str) -> str | None:
+    policy = plugin.get("submodule_policy", {}).get(sub_path)
+    if policy == "skip":
+        return None
+    return policy or "HEAD"
+
+
+def resolve_remote_ref(repo: Path, ref: str) -> str:
+    if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
+        return ref.lower()
+    if ref == "HEAD":
+        candidates = ["HEAD"]
+    else:
+        candidates = [
+            f"refs/tags/{ref}^{{}}",
+            f"refs/tags/{ref}",
+            f"refs/heads/{ref}",
+            ref,
+        ]
+    for candidate in candidates:
+        output = git_output(repo, "ls-remote", "origin", candidate, check=False).strip()
+        if output:
+            return output.split()[0]
+    raise GovernorError(f"Cannot resolve remote ref {ref} for {repo}")
+
+
+def check_submodule_updates(
+    repo: Path, plugin: dict[str, Any] | None = None
+) -> list[dict[str, str]]:
     if not (repo / ".gitmodules").is_file():
         return []
     status_out = git_output(repo, "submodule", "status")
     entries: list[dict[str, str]] = []
+    plugin = plugin or {}
     for line in status_out.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -167,23 +196,38 @@ def check_submodule_updates(repo: Path) -> list[dict[str, str]]:
         if len(parts) < 2:
             continue
         recorded, sub_path = parts[0], parts[1]
+        expectation = submodule_expectation(plugin, sub_path)
+        if expectation is None:
+            continue
         sub_dir = repo / sub_path
         if not sub_dir.is_dir():
             entries.append({"path": sub_path, "recorded": recorded, "remote": "uninitialized"})
             continue
         try:
-            remote_head = git_output(sub_dir, "ls-remote", "origin", "HEAD").split()[0]
+            remote_commit = resolve_remote_ref(sub_dir, expectation)
         except (GovernorError, IndexError):
-            remote_head = "unknown"
-        entries.append({"path": sub_path, "recorded": recorded, "remote": remote_head})
+            remote_commit = "unknown"
+        entries.append({"path": sub_path, "recorded": recorded, "remote": remote_commit})
     return compute_submodule_drift(entries)
 
 
-def update_submodules(repo: Path) -> None:
+def update_submodules(repo: Path, plugin: dict[str, Any]) -> None:
     if not (repo / ".gitmodules").is_file():
         return
+    paths: list[str] = []
+    for line in git_output(repo, "submodule", "status").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.lstrip("-+U").strip().split()
+        if len(parts) >= 2 and submodule_expectation(plugin, parts[1]) == "HEAD":
+            paths.append(parts[1])
     run_command(["git", "submodule", "sync", "--recursive"], repo)
-    run_command(["git", "submodule", "update", "--init", "--recursive", "--remote", "--merge"], repo)
+    if paths:
+        run_command(
+            ["git", "submodule", "update", "--init", "--recursive", "--remote", "--merge", *paths],
+            repo,
+        )
 
 
 def ensure_git_excludes(repo: Path, paths: list[str]) -> None:
@@ -301,7 +345,7 @@ def clone_or_update_plugin(
             run_command(["git", "switch", "--track", "-c", branch, remote_ref], repo)
     run_command(["git", "merge", "--ff-only", remote_ref], repo)
     if do_update_submodules and plugin.get("check_submodules", False):
-        update_submodules(repo)
+        update_submodules(repo, plugin)
     else:
         run_command(["git", "submodule", "sync", "--recursive"], repo)
         run_command(["git", "submodule", "update", "--init", "--recursive"], repo)
@@ -728,7 +772,7 @@ def print_status(config: dict[str, Any]) -> None:
         pkg = package_directory(plugin, plugins_root)
         exists = repo.is_dir()
         head = git_output(repo, "rev-parse", "--short", "HEAD", check=False).strip() if exists else "missing"
-        drift = check_submodule_updates(repo) if exists and plugin.get("check_submodules") else []
+        drift = check_submodule_updates(repo, plugin) if exists and plugin.get("check_submodules") else []
         drift_msg = f", {len(drift)} submodule(s) behind remote" if drift else ""
         print(f"- {plugin['id']} ({plugin.get('display_name', plugin['id'])}): {head} [{pkg}]{drift_msg}")
 
@@ -742,6 +786,13 @@ def verify_all(config: dict[str, Any], *, run_tests: bool = True) -> None:
             incomplete = parse_submodule_status(git_output(repo, "submodule", "status", "--recursive"))
             if incomplete:
                 raise GovernorError("Submodules mismatch:\n" + "\n".join(incomplete))
+            if plugin.get("check_submodules"):
+                drift = check_submodule_updates(repo, plugin)
+                if drift:
+                    details = ", ".join(
+                        f"{item['path']}={item['recorded']}->{item['remote']}" for item in drift
+                    )
+                    raise GovernorError(f"Submodule drift: {details}")
         print(f"Verified {plugin['id']} ({skill_count} skill(s))")
         if run_tests:
             commands = list(plugin.get("verify_commands", []))
