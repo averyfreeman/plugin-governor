@@ -94,6 +94,17 @@ def command_text(argv: list[str]) -> str:
     return shlex.join([str(item) for item in argv])
 
 
+def command_environment(argv: list[str]) -> dict[str, str]:
+    environment = os.environ.copy()
+    executable = Path(argv[0]).name if argv else ""
+    if executable == "uv" or executable.startswith("python"):
+        environment.pop("VIRTUAL_ENV", None)
+        environment.pop("PYTHONPATH", None)
+        environment.pop("PYTHONHOME", None)
+        environment["PYTHONNOUSERSITE"] = "1"
+    return environment
+
+
 def run_command(
     argv: list[str],
     cwd: Path,
@@ -105,9 +116,7 @@ def run_command(
 ) -> subprocess.CompletedProcess[str]:
     print(f"$ (cd {cwd} && {command_text(argv)})", file=sys.stderr)
     try:
-        environment = os.environ.copy()
-        if argv and argv[0] == "uv":
-            environment.pop("VIRTUAL_ENV", None)
+        environment = command_environment(argv)
         if env_extra:
             environment.update(env_extra)
         result = subprocess.run(
@@ -475,16 +484,26 @@ def verify_plugin_structure(plugin: dict[str, Any], plugins_root: Path) -> int:
 
 def run_manifest_commands(commands: list[Any], repo: Path, plugins_root: Path) -> None:
     for entry in commands:
+        expect_stdout: str | None = None
         if isinstance(entry, dict):
             cwd_value = entry.get("cwd", ".")
             argv = entry.get("argv", [])
+            expect_stdout = entry.get("expect_stdout")
         else:
             cwd_value = "."
             argv = entry
         cwd = relative_path(repo, cwd_value, "Plugin command working directory", plugins_root)
         if not argv:
             raise GovernorError("A plugin command entry is empty")
-        run_command([str(item) for item in argv], cwd)
+        argv_text = [str(item) for item in argv]
+        result = run_command(argv_text, cwd, capture=expect_stdout is not None)
+        if expect_stdout is not None:
+            output_lines = {line.strip() for line in (result.stdout or "").splitlines()}
+            if expect_stdout.strip() not in output_lines:
+                raise GovernorError(
+                    f"Command output mismatch for {command_text(argv_text)}: "
+                    f"expected line {expect_stdout!r}, got {result.stdout!r}"
+                )
 
 
 def prepare_plugin(plugin: dict[str, Any], plugins_root: Path) -> None:

@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -168,6 +171,57 @@ class GovernorSymlinkTests(unittest.TestCase):
             self.assertTrue((ide_skills / "demo--greet").is_symlink())
             self.assertEqual((ide_skills / "demo--greet").resolve(), skill_dir)
             self.assertIn("hermes", report)
+
+
+class GovernorCommandTests(unittest.TestCase):
+    def test_command_environment_isolates_python_env(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PYTHONPATH": "/hermes/site-packages",
+                "PYTHONHOME": "/hermes/python",
+                "VIRTUAL_ENV": "/hermes/venv",
+                "KEEP_ME": "1",
+            },
+            clear=False,
+        ):
+            uv_env = governor.command_environment(["uv", "run", "python"])
+            python_env = governor.command_environment(["/opt/homebrew/bin/python3", "-V"])
+            git_env = governor.command_environment(["git", "status"])
+
+        for env in (uv_env, python_env):
+            self.assertNotIn("PYTHONPATH", env)
+            self.assertNotIn("PYTHONHOME", env)
+            self.assertNotIn("VIRTUAL_ENV", env)
+            self.assertEqual(env.get("PYTHONNOUSERSITE"), "1")
+            self.assertEqual(env.get("KEEP_ME"), "1")
+        self.assertEqual(git_env.get("PYTHONPATH"), "/hermes/site-packages")
+        self.assertEqual(git_env.get("KEEP_ME"), "1")
+
+    def test_run_manifest_commands_enforces_expected_stdout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            governor.run_manifest_commands(
+                [
+                    {
+                        "argv": [sys.executable, "-c", "print('specify 1.5.1')"],
+                        "expect_stdout": "specify 1.5.1",
+                    }
+                ],
+                root,
+                root,
+            )
+            with self.assertRaises(governor.GovernorError):
+                governor.run_manifest_commands(
+                    [
+                        {
+                            "argv": [sys.executable, "-c", "print('specify 1.5.1.dev0')"],
+                            "expect_stdout": "specify 1.5.1",
+                        }
+                    ],
+                    root,
+                    root,
+                )
 
 
 class GovernorSubmoduleTests(unittest.TestCase):

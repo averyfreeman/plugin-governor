@@ -52,6 +52,9 @@ required_files = []
 generated_paths = []
 verify_commands = []
 
+# verify_commands entries may be a list of argv strings, or a table with
+# cwd, argv, and optional expect_stdout (matched against complete output lines).
+
 # Optional per-submodule policy map. Use "skip" for intentionally frozen modules,
 # or a tag, branch, or 40-character commit SHA to compare against that reference.
 # Pinned entries are left untouched by --update-submodules.

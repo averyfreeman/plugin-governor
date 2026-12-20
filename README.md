@@ -75,6 +75,7 @@ See [`governor.example.toml`](governor.example.toml) for the full schema:
 - `allowed_git_prefixes`: Optional allowlist of repository URL prefixes (e.g. `["https://github.com/"]`).
 - `[harnesses.<name>]`: Per-harness `enabled`, target directory, CLI name, `mode` (`"symlink"`, `"local-package"`, `"marketplace"`, `"skill-symlink"`), and optional `remove_obsolete_links`.
 - `[[plugins]]`: Plugin `id`, `display_name`, `repository`, `directory`, `package_path`, `harnesses`, `check_submodules`, `verify_commands`, optional `[plugins.submodule_policy]`, optional `[plugins.pnpm]`, and optional `[plugins.pi_mcp]`.
+- `verify_commands` entries may be argv lists or tables with `cwd`, `argv`, and optional `expect_stdout`; a missing expected output line fails verification. Commands that run `uv` or Python executables have inherited `VIRTUAL_ENV`, `PYTHONPATH`, and `PYTHONHOME` removed so plugin environments cannot be shadowed by a harness runtime.
 - `[plugins.submodule_policy]`: Optional per-submodule policy map. Use `"skip"` for intentionally pinned modules, or a tag, branch, or 40-character commit SHA to compare against that reference. `--update-submodules` leaves pinned modules untouched.
 
 ## Testing
