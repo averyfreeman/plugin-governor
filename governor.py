@@ -76,6 +76,7 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
         raise GovernorError("Plugin ids must be present and unique")
 
     allowed_prefixes = config.get("allowed_git_prefixes", [])
+    legacy_owners: dict[str, str] = {}
     for plugin in plugins:
         repository = plugin.get("repository", "")
         if not repository:
@@ -86,6 +87,31 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
             )
         if any(key in plugin for key in ("ref", "branch", "commit", "tag", "sha")):
             raise GovernorError(f"Plugin {plugin['id']} must follow the repository default branch")
+        legacy_ids = plugin.get("legacy_ids", [])
+        if not isinstance(legacy_ids, list) or any(
+            not isinstance(item, str) or not item.strip() for item in legacy_ids
+        ):
+            raise GovernorError(f"Plugin {plugin['id']} legacy_ids must be a list of non-empty strings")
+        for legacy in legacy_ids:
+            if legacy in ids:
+                raise GovernorError(
+                    f"Plugin {plugin['id']} legacy id collides with active plugin id: {legacy}"
+                )
+            owner = legacy_owners.get(legacy)
+            if owner and owner != plugin["id"]:
+                raise GovernorError(
+                    f"Legacy id {legacy} is shared by plugins {owner} and {plugin['id']}"
+                )
+            legacy_owners[legacy] = plugin["id"]
+
+    for harness_name, hcfg in config.get("harnesses", {}).items():
+        obsolete = hcfg.get("obsolete_marketplaces", [])
+        if not isinstance(obsolete, list) or any(
+            not isinstance(item, str) or not item.strip() for item in obsolete
+        ):
+            raise GovernorError(
+                f"Harness {harness_name} obsolete_marketplaces must be a list of non-empty strings"
+            )
 
     return config
 
@@ -705,7 +731,10 @@ def link_harnesses(config: dict[str, Any], *, force: bool = False) -> dict[str, 
         if mode == "symlink":
             plugins_dir = expand_path(hcfg["plugins_dir"])
             plugins_dir.mkdir(parents=True, exist_ok=True)
-            for obsolete in hcfg.get("remove_obsolete_links", []):
+            obsolete_links = list(hcfg.get("remove_obsolete_links", []))
+            for plugin in config.get("plugins", []):
+                obsolete_links.extend(plugin.get("legacy_ids", []))
+            for obsolete in dict.fromkeys(obsolete_links):
                 old_link = plugins_dir / obsolete
                 if old_link.is_symlink():
                     old_link.unlink()
@@ -739,6 +768,344 @@ def link_harnesses(config: dict[str, Any], *, force: bool = False) -> dict[str, 
                     actions.append(f"{link_name}: {state}")
             report[harness_name] = actions
 
+    return report
+
+
+def _indent_width(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def cleanup_hermes_config(config_file: Path, legacy_ids: set[str]) -> list[str]:
+    """Remove obsolete plugin ids from Hermes plugins.enabled/disabled lists."""
+    if not legacy_ids or not config_file.is_file():
+        return []
+    lines = config_file.read_text(encoding="utf-8").splitlines(keepends=True)
+    out: list[str] = []
+    removed: list[str] = []
+    in_plugins = False
+    plugins_indent = 0
+    list_key: str | None = None
+    list_indent = 0
+    for line in lines:
+        stripped = line.strip()
+        indent = _indent_width(line)
+        if not in_plugins:
+            if re.match(r"^plugins:\s*(?:#.*)?$", line.rstrip("\r\n")):
+                in_plugins = True
+                plugins_indent = indent
+                list_key = None
+            out.append(line)
+            continue
+        if stripped and not stripped.startswith("#") and indent <= plugins_indent:
+            in_plugins = False
+            list_key = None
+            out.append(line)
+            continue
+        key_match = re.match(r"^(\s+)(enabled|disabled):\s*(?:#.*)?$", line.rstrip("\r\n"))
+        if key_match:
+            list_key = key_match.group(2)
+            list_indent = len(key_match.group(1))
+            out.append(line)
+            continue
+        if list_key and stripped and not stripped.startswith("#") and indent <= list_indent:
+            list_key = None
+        if list_key:
+            item_match = re.match(r"^\s*-\s*(.+?)\s*$", line.rstrip("\r\n"))
+            if item_match:
+                value = item_match.group(1).strip()
+                if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
+                    value = value[1:-1]
+                else:
+                    value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+                if value in legacy_ids:
+                    removed.append(f"removed hermes {list_key} entry {value}")
+                    continue
+        out.append(line)
+    if removed:
+        config_file.write_text("".join(out), encoding="utf-8")
+    return removed
+
+
+def _resolve_pi_package_source(source: str, agent_dir: Path) -> Path | None:
+    if source.startswith(("npm:", "git:", "http://", "https://", "ssh://")):
+        return None
+    candidate = Path(source).expanduser()
+    if not candidate.is_absolute():
+        return (agent_dir / candidate).resolve()
+    return candidate.resolve()
+
+
+def _rewrite_pi_filter(
+    value: str,
+    plugin_id: str,
+    legacy_ids: set[str],
+    package: Path,
+) -> tuple[str, str | None]:
+    prefix = value[0] if value[:1] in "+-" else ""
+    raw = value[1:] if prefix else value
+    parts = raw.split("/")
+    replacements: dict[str, str] = {}
+    for index, part in enumerate(parts):
+        for legacy in sorted(legacy_ids, key=len, reverse=True):
+            if part == legacy:
+                replacements[part] = plugin_id
+                break
+            if part.startswith(legacy + "-") or part.startswith(legacy + "."):
+                replacements[part] = plugin_id + part[len(legacy):]
+                break
+    if not replacements:
+        return value, None
+    new_raw = "/".join(replacements.get(part, part) for part in parts)
+    target_rel = new_raw[2:] if new_raw.startswith("./") else new_raw
+    if not (package / target_rel).exists():
+        return value, None
+    new_value = prefix + new_raw
+    return new_value, f"{value} -> {new_value}"
+
+
+def cleanup_pi_metadata(
+    config: dict[str, Any], hcfg: dict[str, Any], plugins_root: Path
+) -> list[str]:
+    """Rewrite legacy plugin path components in Pi per-package filters."""
+    agent_dir = expand_path(hcfg.get("agent_dir", "$HOME/.pi/agent"))
+    settings_path = agent_dir / "settings.json"
+    if not settings_path.is_file():
+        return []
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise GovernorError(f"Invalid Pi settings file {settings_path}: {exc}") from exc
+    packages = data.get("packages", [])
+    if not isinstance(packages, list):
+        return []
+    actions: list[str] = []
+    for plugin in config.get("plugins", []):
+        legacy_ids = set(plugin.get("legacy_ids", []))
+        if not legacy_ids:
+            continue
+        package = package_directory(plugin, plugins_root)
+        if not package.is_dir():
+            continue
+        for entry in packages:
+            if not isinstance(entry, dict):
+                continue
+            source = entry.get("source")
+            if not isinstance(source, str):
+                continue
+            if _resolve_pi_package_source(source, agent_dir) != package.resolve():
+                continue
+            for key in ("skills", "extensions"):
+                values = entry.get(key)
+                if not isinstance(values, list):
+                    continue
+                updated: list[Any] = []
+                for value in values:
+                    if isinstance(value, str):
+                        new_value, action = _rewrite_pi_filter(
+                            value, plugin["id"], legacy_ids, package
+                        )
+                        if action:
+                            actions.append(f"pi {key}: {action}")
+                            updated.append(new_value)
+                            continue
+                    updated.append(value)
+                entry[key] = updated
+    if actions:
+        settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return actions
+
+
+def cleanup_antigravity_metadata(
+    hcfg: dict[str, Any], legacy_ids: set[str]
+) -> list[str]:
+    """Remove obsolete plugin entries from Antigravity CLI's config.json."""
+    if not legacy_ids:
+        return []
+    config_path = (
+        expand_path(hcfg["config_file"])
+        if hcfg.get("config_file")
+        else expand_path(hcfg["plugins_dir"]).parent / "config.json"
+    )
+    if not config_path.is_file():
+        return []
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise GovernorError(f"Invalid Antigravity config {config_path}: {exc}") from exc
+    plugins = data.get("plugins")
+    if not isinstance(plugins, dict):
+        return []
+    actions: list[str] = []
+    for legacy in sorted(legacy_ids):
+        if legacy in plugins:
+            del plugins[legacy]
+            actions.append(f"removed antigravity_cli config entry {legacy}")
+    if actions:
+        config_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return actions
+
+
+def _toml_header_path(line: str) -> tuple[str, ...] | None:
+    stripped = line.strip()
+    if not stripped.startswith("[") or stripped.startswith("[["):
+        return None
+    try:
+        parsed = tomllib.loads(stripped)
+    except tomllib.TOMLDecodeError:
+        return None
+    path: list[str] = []
+    node: Any = parsed
+    while isinstance(node, dict) and len(node) == 1:
+        key, value = next(iter(node.items()))
+        path.append(str(key))
+        node = value
+    if isinstance(node, dict) and not node and path:
+        return tuple(path)
+    return None
+
+
+def _split_toml_blocks(text: str) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = []
+    current: dict[str, Any] = {"path": None, "lines": []}
+    for line in text.splitlines(keepends=True):
+        path = _toml_header_path(line) if line.lstrip().startswith("[") else None
+        if path is not None:
+            if current["path"] is not None or current["lines"]:
+                blocks.append(current)
+            current = {"path": path, "lines": [line]}
+        else:
+            current["lines"].append(line)
+    if current["path"] is not None or current["lines"]:
+        blocks.append(current)
+    return blocks
+
+
+def cleanup_codex_metadata(
+    config: dict[str, Any], hcfg: dict[str, Any], legacy_ids: set[str]
+) -> list[str]:
+    """Remove obsolete Codex plugin tables, marketplaces, caches, and catalogs."""
+    obsolete_marketplaces = set(hcfg.get("obsolete_marketplaces", []))
+    if not legacy_ids and not obsolete_marketplaces:
+        return []
+    codex_home = expand_path(hcfg.get("codex_home", "$HOME/.codex"))
+    actions: list[str] = []
+    config_path = codex_home / "config.toml"
+    marketplace_sources: dict[str, str] = {}
+    if config_path.is_file():
+        original = config_path.read_text(encoding="utf-8")
+        kept: list[str] = []
+        changed = False
+        for block in _split_toml_blocks(original):
+            path = block["path"]
+            drop = False
+            if path:
+                if (
+                    path[0] == "marketplaces"
+                    and len(path) >= 2
+                    and path[1] in obsolete_marketplaces
+                ):
+                    try:
+                        parsed = tomllib.loads("".join(block["lines"]))
+                        source = (
+                            parsed.get("marketplaces", {})
+                            .get(path[1], {})
+                            .get("source")
+                        )
+                        if isinstance(source, str):
+                            marketplace_sources[path[1]] = source
+                    except tomllib.TOMLDecodeError:
+                        pass
+                    drop = True
+                    actions.append(f"removed codex marketplace table {path[1]}")
+                elif path[0] == "plugins" and len(path) >= 2:
+                    selector = path[1]
+                    plugin_name, sep, marketplace = selector.rpartition("@")
+                    if sep and (
+                        plugin_name in legacy_ids or marketplace in obsolete_marketplaces
+                    ):
+                        drop = True
+                        actions.append(f"removed codex plugin table {selector}")
+            if drop:
+                changed = True
+            else:
+                kept.append("".join(block["lines"]))
+        if changed:
+            updated_text = "".join(kept)
+            try:
+                tomllib.loads(updated_text)
+            except tomllib.TOMLDecodeError as exc:
+                raise GovernorError(
+                    f"Refusing to write invalid Codex config {config_path}: {exc}"
+                ) from exc
+            config_path.write_text(updated_text, encoding="utf-8")
+
+    cache_root = codex_home / "plugins" / "cache"
+    if cache_root.is_dir():
+        for marketplace_dir in sorted(cache_root.iterdir()):
+            if not marketplace_dir.is_dir() and not marketplace_dir.is_symlink():
+                continue
+            if marketplace_dir.name in obsolete_marketplaces:
+                remove_path(marketplace_dir)
+                actions.append(
+                    f"removed codex marketplace cache {marketplace_dir.name}"
+                )
+                continue
+            for legacy in sorted(legacy_ids):
+                target = marketplace_dir / legacy
+                if target.exists() or target.is_symlink():
+                    remove_path(target)
+                    actions.append(
+                        f"removed codex cache {marketplace_dir.name}/{legacy}"
+                    )
+                    if marketplace_dir.is_dir() and not any(marketplace_dir.iterdir()):
+                        marketplace_dir.rmdir()
+
+    for marketplace_name, source in sorted(marketplace_sources.items()):
+        catalog = expand_path(source) / ".agents" / "plugins" / "marketplace.json"
+        if not catalog.is_file():
+            continue
+        try:
+            data = json.loads(catalog.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if data.get("name") != marketplace_name:
+            continue
+        catalog.unlink()
+        actions.append(f"removed codex marketplace catalog {catalog}")
+        for directory in (catalog.parent, catalog.parent.parent):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+    return actions
+
+
+def cleanup_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
+    """Remove obsolete harness registration metadata left by plugin renames."""
+    plugins_root = resolve_plugins_root(config)
+    legacy_ids: set[str] = set()
+    for plugin in config.get("plugins", []):
+        legacy_ids.update(plugin.get("legacy_ids", []))
+    report: dict[str, list[str]] = {}
+    for harness_name, hcfg in config.get("harnesses", {}).items():
+        if not hcfg.get("enabled", False):
+            continue
+        mode = hcfg.get("mode", "")
+        actions: list[str] = []
+        if harness_name == "hermes" and mode == "symlink":
+            config_file = (
+                expand_path(hcfg["config_file"])
+                if hcfg.get("config_file")
+                else expand_path(hcfg["plugins_dir"]).parent / "config.yaml"
+            )
+            actions.extend(cleanup_hermes_config(config_file, legacy_ids))
+        elif harness_name == "pi" and mode == "local-package":
+            actions.extend(cleanup_pi_metadata(config, hcfg, plugins_root))
+        elif harness_name == "codex" and mode == "marketplace":
+            actions.extend(cleanup_codex_metadata(config, hcfg, legacy_ids))
+        elif harness_name == "antigravity_cli" and mode == "symlink":
+            actions.extend(cleanup_antigravity_metadata(hcfg, legacy_ids))
+        report[harness_name] = actions
     return report
 
 
@@ -894,13 +1261,7 @@ def is_pi_package_installed(agent_dir: Path, package_dir: Path) -> bool:
         source = entry.get("source") if isinstance(entry, dict) else entry
         if not isinstance(source, str):
             continue
-        if source.startswith(("npm:", "git:", "http://", "https://", "ssh://")):
-            continue
-        candidate = Path(source).expanduser()
-        if not candidate.is_absolute():
-            candidate = (agent_dir / candidate).resolve()
-        else:
-            candidate = candidate.resolve()
+        candidate = _resolve_pi_package_source(source, agent_dir)
         if candidate == target:
             return True
     return False
@@ -1152,6 +1513,7 @@ def make_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("status", help="Show plugin checkout, symlink, and submodule drift status")
+    sub.add_parser("cleanup", help="Remove obsolete harness registration metadata and legacy state")
 
     p_sync = sub.add_parser("sync", help="Two-way sync plugin repositories and submodules")
     p_sync.add_argument("--update-submodules", action="store_true", help="Update tracked submodules to remote HEAD")
@@ -1191,6 +1553,9 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 )
             print(json.dumps(reports, indent=2))
+        elif args.command == "cleanup":
+            report = cleanup_harnesses(config)
+            print(json.dumps(report, indent=2))
         elif args.command == "link":
             report = link_harnesses(config, force=args.force)
             print(json.dumps(report, indent=2))
@@ -1200,6 +1565,8 @@ def main(argv: list[str] | None = None) -> int:
                 prepare_plugin(plugin, plugins_root)
             link_report = link_harnesses(config, force=args.force)
             print("Linked:", json.dumps(link_report, indent=2))
+            cleanup_report = cleanup_harnesses(config)
+            print("Cleaned:", json.dumps(cleanup_report, indent=2))
             if not args.no_install:
                 install_report = install_harnesses(config)
                 print("Installed:", json.dumps(install_report, indent=2))

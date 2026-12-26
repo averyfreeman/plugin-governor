@@ -25,6 +25,8 @@ cli = "codex"
 mode = "marketplace"
 marketplace_name = "local-governor"
 marketplace_display_name = "Local Plugins (Governor)"
+# Retired Codex marketplaces to prune from config.toml, cache, and catalog.
+obsolete_marketplaces = []
 
 [harnesses.antigravity_cli]
 enabled = true
@@ -47,6 +49,9 @@ package_path = "."
 category = "Developer Tools"
 harnesses = ["hermes", "pi", "codex", "antigravity_cli"]
 check_submodules = true
+# Optional old plugin ids from before a rename. Governor removes them from harness
+# configs, symlink dirs, and Codex caches; Pi filter paths are rewritten in place.
+# legacy_ids = ["old-plugin-id"]
 # Optional JSON pin file updated when latest-tag submodule pins advance.
 # submodule_pin_file = "upstream-pins.json"
 # manage_only = true skips harness install/link and package/skills verification

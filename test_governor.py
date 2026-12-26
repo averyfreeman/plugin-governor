@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -404,6 +405,229 @@ class GovernorHarnessInstallTests(unittest.TestCase):
         pkg = Path("/Users/demo/.agents/plugins/spec-bbq")
         expanded = governor.expand_plugin_vars(["run", "${PLUGIN_ROOT}/cmd/spec-bbq"], pkg)
         self.assertEqual(expanded, ["run", "/Users/demo/.agents/plugins/spec-bbq/cmd/spec-bbq"])
+
+
+class GovernorCleanupTests(unittest.TestCase):
+    def test_cleanup_hermes_config_removes_legacy_entries_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp).resolve() / "config.yaml"
+            config_file.write_text(
+                "plugins:\n"
+                "  enabled:\n"
+                "    - linkedin-chatgpt-adjunct\n"
+                "    - linkedin-manager\n"
+                "  disabled:\n"
+                "    - long-running-tasks-plugin\n"
+                "    - other\n"
+                "  auto_apply: true\n"
+                "other:\n"
+                "  - linkedin-chatgpt-adjunct\n",
+                encoding="utf-8",
+            )
+            legacy = {"linkedin-chatgpt-adjunct", "long-running-tasks-plugin"}
+            actions = governor.cleanup_hermes_config(config_file, legacy)
+            self.assertEqual(len(actions), 2)
+            text = config_file.read_text(encoding="utf-8")
+            self.assertIn("    - linkedin-manager\n", text)
+            self.assertIn("    - other\n", text)
+            self.assertIn("other:\n  - linkedin-chatgpt-adjunct\n", text)
+            self.assertNotIn("- linkedin-chatgpt-adjunct\n", text.split("other:")[0])
+            self.assertNotIn("- long-running-tasks-plugin\n", text)
+            self.assertEqual(governor.cleanup_hermes_config(config_file, legacy), [])
+
+    def test_cleanup_pi_metadata_rewrites_legacy_filters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            plugins_root = root / "plugins"
+            package = plugins_root / "linkedin-manager" / "plugins" / "linkedin-manager"
+            skill = package / "skills" / "linkedin-manager" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("---\nname: linkedin-manager\n---\n", encoding="utf-8")
+            extension = package / "extensions" / "linkedin-manager-pi.ts"
+            extension.parent.mkdir(parents=True)
+            extension.write_text("export {};\n", encoding="utf-8")
+            agent_dir = root / "pi"
+            agent_dir.mkdir()
+            settings_path = agent_dir / "settings.json"
+            settings_path.write_text(
+                json.dumps(
+                    {
+                        "packages": [
+                            {
+                                "source": str(package),
+                                "skills": [
+                                    "-skills/linkedin-adjunct/SKILL.md",
+                                    "+skills/linkedin-manager/SKILL.md",
+                                ],
+                                "extensions": ["-extensions/linkedin-adjunct-pi.ts"],
+                            },
+                            {
+                                "source": str(root / "other-package"),
+                                "skills": ["-skills/linkedin-adjunct/SKILL.md"],
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            config = {
+                "plugins_root": str(plugins_root),
+                "plugins": [
+                    {
+                        "id": "linkedin-manager",
+                        "directory": "linkedin-manager",
+                        "package_path": "plugins/linkedin-manager",
+                        "legacy_ids": ["linkedin-adjunct", "linkedin-chatgpt-adjunct"],
+                    }
+                ],
+            }
+            hcfg = {"enabled": True, "agent_dir": str(agent_dir), "mode": "local-package"}
+            actions = governor.cleanup_pi_metadata(config, hcfg, plugins_root)
+            self.assertEqual(len(actions), 2)
+            data = json.loads(settings_path.read_text(encoding="utf-8"))
+            entry = data["packages"][0]
+            self.assertEqual(
+                entry["skills"],
+                ["-skills/linkedin-manager/SKILL.md", "+skills/linkedin-manager/SKILL.md"],
+            )
+            self.assertEqual(entry["extensions"], ["-extensions/linkedin-manager-pi.ts"])
+            self.assertEqual(
+                data["packages"][1]["skills"], ["-skills/linkedin-adjunct/SKILL.md"]
+            )
+            self.assertEqual(governor.cleanup_pi_metadata(config, hcfg, plugins_root), [])
+
+    def test_cleanup_antigravity_metadata_removes_legacy_plugin_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            plugins_dir = root / "config" / "plugins"
+            plugins_dir.mkdir(parents=True)
+            config_path = root / "config" / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "plugins": {
+                            "long-running-tasks-plugin": {"enabled": False},
+                            "linkedin-chatgpt-adjunct": {"enabled": False},
+                            "spec-bbq": {"enabled": True},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            hcfg = {"enabled": True, "mode": "symlink", "plugins_dir": str(plugins_dir)}
+            actions = governor.cleanup_antigravity_metadata(
+                hcfg, {"long-running-tasks-plugin", "linkedin-chatgpt-adjunct"}
+            )
+            self.assertEqual(len(actions), 2)
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["plugins"], {"spec-bbq": {"enabled": True}})
+            self.assertEqual(
+                governor.cleanup_antigravity_metadata(
+                    hcfg, {"long-running-tasks-plugin", "linkedin-chatgpt-adjunct"}
+                ),
+                [],
+            )
+
+    def test_cleanup_codex_metadata_removes_legacy_marketplace_and_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            codex_home = root / "codex"
+            old_source = root / "old-codex-home"
+            catalog = old_source / ".agents" / "plugins" / "marketplace.json"
+            catalog.parent.mkdir(parents=True)
+            catalog.write_text(
+                json.dumps({"name": "avery-codex-local", "plugins": []}),
+                encoding="utf-8",
+            )
+            config_path = codex_home / "config.toml"
+            config_path.parent.mkdir(parents=True)
+            config_path.write_text(
+                'model = "gpt"\n'
+                "\n"
+                "[marketplaces.local-governor]\n"
+                'source_type = "local"\n'
+                'source = "/tmp/plugins"\n'
+                "\n"
+                "[marketplaces.avery-codex-local]\n"
+                'source_type = "local"\n'
+                f'source = "{old_source}"\n'
+                "\n"
+                '[plugins."spec-bbq@local-governor"]\n'
+                "enabled = true\n"
+                "\n"
+                '[plugins."linkedin-chatgpt-adjunct@avery-codex-local"]\n'
+                "enabled = true\n"
+                "\n"
+                '[plugins."spec-bbq@avery-codex-local"]\n'
+                "enabled = true\n"
+                "\n"
+                '[plugins."linkedin-adjunct@local-governor"]\n'
+                "enabled = false\n"
+                "\n"
+                '[plugins."other@local-governor"]\n'
+                "enabled = true\n",
+                encoding="utf-8",
+            )
+            cache_root = codex_home / "plugins" / "cache"
+            stale_market_cache = cache_root / "avery-codex-local" / "linkedin-chatgpt-adjunct" / "0.1.0"
+            stale_id_cache = cache_root / "local-governor" / "linkedin-adjunct" / "0.1.0"
+            active_cache = cache_root / "local-governor" / "spec-bbq" / "0.8.2"
+            for directory in (stale_market_cache, stale_id_cache, active_cache):
+                directory.mkdir(parents=True)
+            hcfg = {
+                "enabled": True,
+                "mode": "marketplace",
+                "codex_home": str(codex_home),
+                "obsolete_marketplaces": ["avery-codex-local"],
+            }
+            legacy = {"linkedin-chatgpt-adjunct", "linkedin-adjunct"}
+            actions = governor.cleanup_codex_metadata({}, hcfg, legacy)
+            self.assertTrue(actions)
+            data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["model"], "gpt")
+            self.assertNotIn("avery-codex-local", data["marketplaces"])
+            self.assertNotIn("linkedin-adjunct@local-governor", data["plugins"])
+            self.assertIn("spec-bbq@local-governor", data["plugins"])
+            self.assertIn("other@local-governor", data["plugins"])
+            self.assertFalse(stale_market_cache.exists())
+            self.assertFalse(stale_id_cache.exists())
+            self.assertTrue(active_cache.is_dir())
+            self.assertFalse(catalog.exists())
+            self.assertFalse((old_source / ".agents").exists())
+            self.assertEqual(governor.cleanup_codex_metadata({}, hcfg, legacy), [])
+
+    def test_link_harnesses_removes_legacy_ids_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            plugins_root = root / "plugins"
+            pkg = plugins_root / "linkedin-manager"
+            pkg.mkdir(parents=True)
+            hermes_dir = root / "hermes"
+            hermes_dir.mkdir()
+            old_link = hermes_dir / "linkedin-adjunct"
+            old_link.symlink_to(pkg)
+            config = {
+                "plugins_root": str(plugins_root),
+                "harnesses": {
+                    "hermes": {
+                        "enabled": True,
+                        "plugins_dir": str(hermes_dir),
+                        "mode": "symlink",
+                    }
+                },
+                "plugins": [
+                    {
+                        "id": "linkedin-manager",
+                        "directory": "linkedin-manager",
+                        "package_path": ".",
+                        "legacy_ids": ["linkedin-adjunct"],
+                        "harnesses": ["hermes"],
+                    }
+                ],
+            }
+            governor.link_harnesses(config)
+            self.assertFalse(old_link.exists() or old_link.is_symlink())
+            self.assertTrue((hermes_dir / "linkedin-manager").is_symlink())
 
 
 def run_git(repo: Path, *args: str) -> str:
