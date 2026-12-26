@@ -47,16 +47,32 @@ package_path = "."
 category = "Developer Tools"
 harnesses = ["hermes", "pi", "codex", "antigravity_cli"]
 check_submodules = true
+# Optional JSON pin file updated when latest-tag submodule pins advance.
+# submodule_pin_file = "upstream-pins.json"
+# manage_only = true skips harness install/link and package/skills verification
+# while still participating in sync/status (use for repositories like Governor).
 runtime_commands = []
 required_files = []
 generated_paths = []
 verify_commands = []
 
 # verify_commands entries may be a list of argv strings, or a table with
-# cwd, argv, and optional expect_stdout (matched against complete output lines).
+# cwd, argv, and optional expect_stdout (complete output line) or
+# expect_stdout_regex (matched against any output line).
 
 # Optional per-submodule policy map. Use "skip" for intentionally frozen modules,
-# or a tag, branch, or 40-character commit SHA to compare against that reference.
-# Pinned entries are left untouched by --update-submodules.
+# "latest-tag" to track the newest stable semver tag and update submodule_pin_file
+# on sync, or a tag, branch, or 40-character commit SHA to compare against that
+# reference. Pinned entries are left untouched by --update-submodules.
 # [plugins.submodule_policy]
-# "upstream/some-module" = "v1.2.3"
+# "upstream/some-module" = "latest-tag"
+
+# Optional repository that only participates in sync/status:
+# [[plugins]]
+# id = "governor"
+# display_name = "Governor"
+# repository = "https://github.com/your-org/plugin-governor.git"
+# directory = "governor"
+# package_path = "."
+# harnesses = []
+# manage_only = true

@@ -189,6 +189,119 @@ def resolve_remote_ref(repo: Path, ref: str) -> str:
     raise GovernorError(f"Cannot resolve remote ref {ref} for {repo}")
 
 
+SEMVER_TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+
+
+def parse_semver_tag(tag: str) -> tuple[int, int, int] | None:
+    match = SEMVER_TAG_RE.match(tag.strip())
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def remote_tag_entries(repo: Path) -> dict[str, dict[str, str]]:
+    output = git_output(repo, "ls-remote", "--tags", "origin", check=False)
+    entries: dict[str, dict[str, str]] = {}
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        sha, ref = parts[0], parts[1]
+        if not ref.startswith("refs/tags/"):
+            continue
+        name = ref.removeprefix("refs/tags/")
+        peeled = name.endswith("^{}")
+        if peeled:
+            name = name[:-3]
+        entry = entries.setdefault(name, {})
+        if peeled:
+            entry["peeled"] = sha
+        else:
+            entry["ref"] = sha
+    return entries
+
+
+def remote_tags(repo: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for name, entry in remote_tag_entries(repo).items():
+        sha = entry.get("ref") or entry.get("peeled")
+        if sha:
+            result[name] = sha
+    return result
+
+
+def latest_remote_tag(repo: Path) -> tuple[str, str] | None:
+    candidates: list[tuple[tuple[int, int, int], str, str]] = []
+    for name, entry in remote_tag_entries(repo).items():
+        parsed = parse_semver_tag(name)
+        sha = entry.get("peeled") or entry.get("ref")
+        if parsed is None or not sha:
+            continue
+        candidates.append((parsed, name, sha))
+    if not candidates:
+        return None
+    _, name, sha = max(candidates, key=lambda item: item[0])
+    return name, sha
+
+
+def local_tag_refs(repo: Path) -> dict[str, str]:
+    names = [
+        line.strip()
+        for line in git_output(repo, "for-each-ref", "--format=%(refname:short)", "refs/tags").splitlines()
+        if line.strip()
+    ]
+    return {name: git_output(repo, "rev-parse", name).strip() for name in names}
+
+
+def commit_messages_since(repo: Path, latest_tag: str | None) -> list[str]:
+    revision_range = f"{latest_tag}..HEAD" if latest_tag else "HEAD"
+    output = git_output(repo, "log", "--format=%B%x00", revision_range, check=False)
+    return [chunk.strip() for chunk in output.split("\x00") if chunk.strip()]
+
+
+def commit_bump_level(messages: list[str]) -> str:
+    level = "patch"
+    for message in messages:
+        lines = message.splitlines()
+        subject = lines[0] if lines else ""
+        breaking = bool(re.match(r"^[\w-]+(?:\([^)]*\))?!:", subject)) or any(
+            line.strip().startswith(("BREAKING CHANGE", "BREAKING-CHANGE")) for line in lines
+        )
+        if breaking:
+            return "major"
+        if re.match(r"^feat(?:\([^)]*\))?!?:", subject):
+            level = "minor"
+    return level
+
+
+def next_semver_tag(latest_tag: str | None, messages: list[str]) -> str:
+    if latest_tag is None:
+        return "v0.1.0"
+    parsed = parse_semver_tag(latest_tag)
+    if parsed is None:
+        raise GovernorError(f"Cannot parse latest tag as semver: {latest_tag}")
+    major, minor, patch = parsed
+    level = commit_bump_level(messages)
+    if level == "major":
+        if major == 0:
+            return f"v0.{minor + 1}.0"
+        return f"v{major + 1}.0.0"
+    if level == "minor":
+        return f"v{major}.{minor + 1}.0"
+    return f"v{major}.{minor}.{patch + 1}"
+
+
+def latest_local_tag(repo: Path) -> str | None:
+    candidates = [
+        (parsed, name)
+        for name in local_tag_refs(repo)
+        if (parsed := parse_semver_tag(name)) is not None
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: item[0])[1]
+
+
 def check_submodule_updates(
     repo: Path, plugin: dict[str, Any] | None = None
 ) -> list[dict[str, str]]:
@@ -213,30 +326,98 @@ def check_submodule_updates(
             entries.append({"path": sub_path, "recorded": recorded, "remote": "uninitialized"})
             continue
         try:
-            remote_commit = resolve_remote_ref(sub_dir, expectation)
+            if expectation == "latest-tag":
+                latest = latest_remote_tag(sub_dir)
+                remote_commit = latest[1] if latest else "unknown"
+            else:
+                remote_commit = resolve_remote_ref(sub_dir, expectation)
         except (GovernorError, IndexError):
             remote_commit = "unknown"
         entries.append({"path": sub_path, "recorded": recorded, "remote": remote_commit})
     return compute_submodule_drift(entries)
 
 
+def refresh_latest_tag_submodules(
+    repo: Path, plugin: dict[str, Any], paths: list[str] | None = None
+) -> list[dict[str, str]]:
+    if not (repo / ".gitmodules").is_file():
+        return []
+    if paths is None:
+        paths = []
+        for line in git_output(repo, "submodule", "status").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parts = stripped.lstrip("-+U").strip().split()
+            if len(parts) >= 2 and submodule_expectation(plugin, parts[1]) == "latest-tag":
+                paths.append(parts[1])
+    updated: list[dict[str, str]] = []
+    pin_file_name = plugin.get("submodule_pin_file")
+    pin_path: Path | None = None
+    pin_data: dict[str, Any] | None = None
+    if pin_file_name:
+        pin_path = relative_path(repo, pin_file_name, "Submodule pin file", repo)
+        if pin_path.is_file():
+            try:
+                loaded = json.loads(pin_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                raise GovernorError(f"Invalid submodule pin file {pin_path}: {exc}") from exc
+            if isinstance(loaded, dict):
+                pin_data = loaded
+    for sub_path in paths:
+        sub_dir = repo / sub_path
+        if not sub_dir.is_dir():
+            continue
+        latest = latest_remote_tag(sub_dir)
+        if not latest:
+            continue
+        tag, commit = latest
+        current = git_output(sub_dir, "rev-parse", "HEAD", check=False).strip()
+        if current == commit:
+            continue
+        sub_status = git_output(sub_dir, "status", "--porcelain=v1", "--untracked-files=no", check=False)
+        if sub_status.strip():
+            raise GovernorError(f"Refusing to update modified submodule {sub_dir}:\n{sub_status}")
+        run_command(["git", "fetch", "--tags", "origin"], sub_dir)
+        run_command(["git", "checkout", "--detach", commit], sub_dir)
+        updated.append({"path": sub_path, "ref": tag, "commit": commit})
+        if pin_data is not None:
+            key = Path(sub_path).name
+            if isinstance(pin_data.get(key), dict):
+                pin_data[key]["ref"] = tag
+                pin_data[key]["commit"] = commit
+            else:
+                pin_data[key] = {"ref": tag, "commit": commit}
+    if updated and pin_path is not None and pin_data is not None:
+        pin_path.write_text(json.dumps(pin_data, indent=2) + "\n", encoding="utf-8")
+    return updated
+
+
 def update_submodules(repo: Path, plugin: dict[str, Any]) -> None:
     if not (repo / ".gitmodules").is_file():
         return
     paths: list[str] = []
+    latest_paths: list[str] = []
     for line in git_output(repo, "submodule", "status").splitlines():
         stripped = line.strip()
         if not stripped:
             continue
         parts = stripped.lstrip("-+U").strip().split()
-        if len(parts) >= 2 and submodule_expectation(plugin, parts[1]) == "HEAD":
+        if len(parts) < 2:
+            continue
+        expectation = submodule_expectation(plugin, parts[1])
+        if expectation == "HEAD":
             paths.append(parts[1])
+        elif expectation == "latest-tag":
+            latest_paths.append(parts[1])
     run_command(["git", "submodule", "sync", "--recursive"], repo)
     if paths:
         run_command(
             ["git", "submodule", "update", "--init", "--recursive", "--remote", "--merge", *paths],
             repo,
         )
+    if latest_paths:
+        refresh_latest_tag_submodules(repo, plugin, latest_paths)
 
 
 def ensure_git_excludes(repo: Path, paths: list[str]) -> None:
@@ -316,12 +497,115 @@ def package_directory(plugin: dict[str, Any], plugins_root: Path) -> Path:
     return relative_path(repo, plugin.get("package_path", "."), "Plugin package", plugins_root)
 
 
+def sync_state(repo: Path, branch: str) -> dict[str, Any]:
+    counts = git_output(
+        repo, "rev-list", "--left-right", "--count", f"HEAD...origin/{branch}", check=False
+    ).split()
+    ahead = int(counts[0]) if len(counts) >= 2 else 0
+    behind = int(counts[1]) if len(counts) >= 2 else 0
+    status = git_output(repo, "status", "--porcelain=v1", "--untracked-files=all")
+    dirty = [line for line in status.splitlines() if line.strip()]
+    remote = remote_tags(repo)
+    local = local_tag_refs(repo)
+    unpushed_tags = [tag for tag, sha in local.items() if remote.get(tag) != sha]
+    return {
+        "ahead": ahead,
+        "behind": behind,
+        "dirty": dirty,
+        "unpushed_tags": unpushed_tags,
+        "local_work": bool(dirty) or ahead > 0 or bool(unpushed_tags),
+        "diverged": ahead > 0 and behind > 0,
+    }
+
+
+def publish_local_changes(
+    plugin: dict[str, Any],
+    repo: Path,
+    report: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    auto_confirm: bool,
+    no_push: bool,
+    interactive: bool | None,
+) -> dict[str, Any]:
+    dirty = state["dirty"]
+    ahead = state["ahead"]
+    unpushed_tags = state["unpushed_tags"]
+    head_tags = [
+        tag.strip()
+        for tag in git_output(repo, "tag", "--points-at", "HEAD", check=False).splitlines()
+        if tag.strip() and parse_semver_tag(tag.strip()) is not None
+    ]
+    if dirty:
+        latest_tag = latest_local_tag(repo)
+        preview = commit_messages_since(repo, latest_tag)
+        preview.append("chore: sync local changes")
+        candidate_tag = next_semver_tag(latest_tag, preview)
+    elif head_tags:
+        candidate_tag = max(head_tags, key=lambda tag: parse_semver_tag(tag) or (0, 0, 0))
+    else:
+        latest_tag = latest_local_tag(repo)
+        candidate_tag = next_semver_tag(latest_tag, commit_messages_since(repo, latest_tag))
+    parts: list[str] = []
+    if dirty:
+        parts.append(f"{len(dirty)} changed file(s)")
+    if ahead:
+        parts.append(f"{ahead} unpushed commit(s)")
+    if unpushed_tags:
+        parts.append(f"{len(unpushed_tags)} unpushed tag(s)")
+    question = f"{plugin['id']}: {', '.join(parts)} -> commit, tag {candidate_tag}, push? [y/N] "
+    report["tag"] = candidate_tag
+    if no_push:
+        report["action"] = "pending"
+        return report
+    approved = auto_confirm
+    if not approved:
+        is_tty = interactive if interactive is not None else (sys.stdin.isatty() and sys.stdout.isatty())
+        if not is_tty:
+            report["action"] = "pending"
+            return report
+        try:
+            answer = input(question).strip().lower()
+        except EOFError:
+            answer = ""
+        approved = answer in ("y", "yes")
+    if not approved:
+        report["action"] = "skipped"
+        return report
+    if dirty:
+        run_command(["git", "add", "-A"], repo)
+        run_command(["git", "commit", "-m", "chore: sync local changes"], repo)
+    new_head_tags = [
+        tag.strip()
+        for tag in git_output(repo, "tag", "--points-at", "HEAD", check=False).splitlines()
+        if tag.strip() and parse_semver_tag(tag.strip()) is not None
+    ]
+    if new_head_tags:
+        new_tag = max(new_head_tags, key=lambda tag: parse_semver_tag(tag) or (0, 0, 0))
+    else:
+        latest_tag = latest_local_tag(repo)
+        new_tag = next_semver_tag(latest_tag, commit_messages_since(repo, latest_tag))
+        run_command(["git", "tag", "-a", new_tag, "-m", f"Release {new_tag}"], repo)
+    branch = git_output(repo, "branch", "--show-current").strip()
+    run_command(["git", "push", "origin", branch], repo)
+    remote = remote_tags(repo)
+    for tag, sha in local_tag_refs(repo).items():
+        if remote.get(tag) != sha:
+            run_command(["git", "push", "origin", f"refs/tags/{tag}"], repo)
+    report["action"] = "published"
+    report["tag"] = new_tag
+    return report
+
+
 def clone_or_update_plugin(
     plugin: dict[str, Any],
     plugins_root: Path,
     *,
     do_update_submodules: bool = False,
-) -> Path:
+    auto_confirm: bool = False,
+    no_push: bool = False,
+    interactive: bool | None = None,
+) -> dict[str, Any]:
     plugins_root.mkdir(parents=True, exist_ok=True)
     repo = repo_directory(plugin, plugins_root)
     if repo.is_symlink():
@@ -338,8 +622,6 @@ def clone_or_update_plugin(
 
     generated = plugin.get("generated_paths", [])
     ensure_git_excludes(repo, generated)
-    reset_expected_overlay(repo, plugin)
-    assert_clean_repo(repo)
     remove_generated_paths(repo, generated, plugins_root)
 
     branch = default_branch(repo)
@@ -352,15 +634,68 @@ def clone_or_update_plugin(
             run_command(["git", "switch", branch], repo)
         else:
             run_command(["git", "switch", "--track", "-c", branch, remote_ref], repo)
-    run_command(["git", "merge", "--ff-only", remote_ref], repo)
-    if do_update_submodules and plugin.get("check_submodules", False):
-        update_submodules(repo, plugin)
-    else:
+
+    report: dict[str, Any] = {"id": plugin["id"], "repo": str(repo), "status": "unknown", "action": "none"}
+    state = sync_state(repo, branch)
+    if state["diverged"]:
+        report.update(status="diverged", action="skipped", ahead=state["ahead"], behind=state["behind"])
+        print(
+            f"DIVERGED {plugin['id']}: {state['ahead']} local commit(s), {state['behind']} remote commit(s); skipped",
+            file=sys.stderr,
+        )
+        return report
+
+    if (repo / ".gitmodules").is_file():
         run_command(["git", "submodule", "sync", "--recursive"], repo)
         run_command(["git", "submodule", "update", "--init", "--recursive"], repo)
-    apply_expected_overlay(repo, plugin)
-    ensure_git_excludes(repo, generated)
-    return repo
+        if do_update_submodules:
+            update_submodules(repo, plugin)
+        else:
+            refresh_latest_tag_submodules(repo, plugin)
+
+    state = sync_state(repo, branch)
+    if state["diverged"]:
+        report.update(status="diverged", action="skipped", ahead=state["ahead"], behind=state["behind"])
+        print(
+            f"DIVERGED {plugin['id']}: {state['ahead']} local commit(s), {state['behind']} remote commit(s); skipped",
+            file=sys.stderr,
+        )
+        return report
+    if state["behind"] > 0 and state["local_work"]:
+        report.update(
+            status="blocked",
+            action="skipped",
+            ahead=state["ahead"],
+            behind=state["behind"],
+            dirty=len(state["dirty"]),
+        )
+        print(
+            f"BLOCKED {plugin['id']}: local changes with {state['behind']} remote commit(s) behind; skipped",
+            file=sys.stderr,
+        )
+        return report
+    if state["local_work"]:
+        report.update(
+            status="local-changes",
+            dirty=len(state["dirty"]),
+            ahead=state["ahead"],
+            unpushed_tags=state["unpushed_tags"],
+        )
+        return publish_local_changes(
+            plugin,
+            repo,
+            report,
+            state,
+            auto_confirm=auto_confirm,
+            no_push=no_push,
+            interactive=interactive,
+        )
+    if state["behind"] > 0:
+        run_command(["git", "merge", "--ff-only", remote_ref], repo)
+        report.update(status="fast-forwarded", action="updated", behind=state["behind"])
+        return report
+    report.update(status="synced")
+    return report
 
 
 def ensure_symlink(link_path: Path, target_path: Path, *, force: bool = False) -> str:
@@ -408,7 +743,7 @@ def link_harnesses(config: dict[str, Any], *, force: bool = False) -> dict[str, 
                     actions.append(f"removed obsolete path {obsolete}")
 
             for plugin in config.get("plugins", []):
-                if harness_name not in plugin.get("harnesses", []):
+                if plugin.get("manage_only") or harness_name not in plugin.get("harnesses", []):
                     continue
                 pkg = package_directory(plugin, plugins_root)
                 state = ensure_symlink(plugins_dir / plugin["id"], pkg, force=force)
@@ -419,7 +754,7 @@ def link_harnesses(config: dict[str, Any], *, force: bool = False) -> dict[str, 
             skills_dir = expand_path(hcfg["skills_dir"])
             skills_dir.mkdir(parents=True, exist_ok=True)
             for plugin in config.get("plugins", []):
-                if harness_name not in plugin.get("harnesses", []):
+                if plugin.get("manage_only") or harness_name not in plugin.get("harnesses", []):
                     continue
                 pkg = package_directory(plugin, plugins_root)
                 pkg_skills = pkg / "skills"
@@ -452,6 +787,8 @@ def read_plugin_manifest(package: Path) -> dict[str, Any]:
 
 
 def verify_plugin_structure(plugin: dict[str, Any], plugins_root: Path) -> int:
+    if plugin.get("manage_only"):
+        return 0
     package = package_directory(plugin, plugins_root)
     if not package.is_dir():
         raise GovernorError(f"Plugin package directory is missing: {package}")
@@ -485,24 +822,35 @@ def verify_plugin_structure(plugin: dict[str, Any], plugins_root: Path) -> int:
 def run_manifest_commands(commands: list[Any], repo: Path, plugins_root: Path) -> None:
     for entry in commands:
         expect_stdout: str | None = None
+        expect_stdout_regex: str | None = None
         if isinstance(entry, dict):
             cwd_value = entry.get("cwd", ".")
             argv = entry.get("argv", [])
             expect_stdout = entry.get("expect_stdout")
+            expect_stdout_regex = entry.get("expect_stdout_regex")
         else:
             cwd_value = "."
             argv = entry
+            expect_stdout = None
         cwd = relative_path(repo, cwd_value, "Plugin command working directory", plugins_root)
         if not argv:
             raise GovernorError("A plugin command entry is empty")
         argv_text = [str(item) for item in argv]
-        result = run_command(argv_text, cwd, capture=expect_stdout is not None)
+        capture = expect_stdout is not None or expect_stdout_regex is not None
+        result = run_command(argv_text, cwd, capture=capture)
         if expect_stdout is not None:
             output_lines = {line.strip() for line in (result.stdout or "").splitlines()}
             if expect_stdout.strip() not in output_lines:
                 raise GovernorError(
                     f"Command output mismatch for {command_text(argv_text)}: "
                     f"expected line {expect_stdout!r}, got {result.stdout!r}"
+                )
+        if expect_stdout_regex is not None:
+            pattern = re.compile(expect_stdout_regex)
+            if not any(pattern.search(line) for line in (result.stdout or "").splitlines()):
+                raise GovernorError(
+                    f"Command output mismatch for {command_text(argv_text)}: "
+                    f"expected regex {expect_stdout_regex!r}, got {result.stdout!r}"
                 )
 
 
@@ -620,7 +968,7 @@ def codex_catalog_document(config: dict[str, Any]) -> dict[str, Any]:
     display_name = codex_cfg.get("marketplace_display_name", "Local Plugins (Governor)")
     entries = []
     for plugin in config.get("plugins", []):
-        if "codex" not in plugin.get("harnesses", []):
+        if plugin.get("manage_only") or "codex" not in plugin.get("harnesses", []):
             continue
         package = package_directory(plugin, plugins_root)
         relative = package.relative_to(plugins_root).as_posix()
@@ -690,7 +1038,7 @@ def install_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
         ).stdout or ""
         actions = []
         for plugin in config.get("plugins", []):
-            if "hermes" not in plugin.get("harnesses", []):
+            if plugin.get("manage_only") or "hermes" not in plugin.get("harnesses", []):
                 continue
             if parse_hermes_enabled(listed, plugin["id"]):
                 actions.append(f"{plugin['id']}: enabled")
@@ -706,7 +1054,7 @@ def install_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
         agent_dir = expand_path(pi_cfg.get("agent_dir", "$HOME/.pi/agent"))
         actions = []
         for plugin in config.get("plugins", []):
-            if "pi" not in plugin.get("harnesses", []):
+            if plugin.get("manage_only") or "pi" not in plugin.get("harnesses", []):
                 continue
             pkg = package_directory(plugin, plugins_root)
             if not is_pi_package_installed(agent_dir, pkg):
@@ -741,7 +1089,7 @@ def install_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
         run_command([cli, "plugin", "marketplace", "add", str(plugins_root)], plugins_root, check=True, timeout=120)
         actions = []
         for plugin in config.get("plugins", []):
-            if "codex" not in plugin.get("harnesses", []):
+            if plugin.get("manage_only") or "codex" not in plugin.get("harnesses", []):
                 continue
             pkg = package_directory(plugin, plugins_root)
             version = str(read_plugin_manifest(pkg).get("version", ""))
@@ -771,7 +1119,7 @@ def install_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
         enabled_ids = {item.get("name") for item in listed if isinstance(item, dict) and item.get("enabled")}
         actions = []
         for plugin in config.get("plugins", []):
-            if "antigravity_cli" not in plugin.get("harnesses", []):
+            if plugin.get("manage_only") or "antigravity_cli" not in plugin.get("harnesses", []):
                 continue
             if plugin["id"] in enabled_ids:
                 actions.append(f"{plugin['id']}: enabled")
@@ -812,7 +1160,10 @@ def verify_all(config: dict[str, Any], *, run_tests: bool = True) -> None:
                         f"{item['path']}={item['recorded']}->{item['remote']}" for item in drift
                     )
                     raise GovernorError(f"Submodule drift: {details}")
-        print(f"Verified {plugin['id']} ({skill_count} skill(s))")
+        if skill_count:
+            print(f"Verified {plugin['id']} ({skill_count} skill(s))")
+        else:
+            print(f"Verified {plugin['id']} (managed repository)")
         if run_tests:
             commands = list(plugin.get("verify_commands", []))
             if plugin.get("pnpm"):
@@ -830,8 +1181,10 @@ def make_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="Show plugin checkout, symlink, and submodule drift status")
 
-    p_sync = sub.add_parser("sync", help="Clone or fast-forward plugin repositories and submodules")
+    p_sync = sub.add_parser("sync", help="Two-way sync plugin repositories and submodules")
     p_sync.add_argument("--update-submodules", action="store_true", help="Update tracked submodules to remote HEAD")
+    p_sync.add_argument("--yes", action="store_true", help="Auto-confirm commit, tag, and push for local changes")
+    p_sync.add_argument("--no-push", action="store_true", help="Detect and report local changes without committing or pushing")
 
     p_link = sub.add_parser("link", help="Create or repair symlinks for all enabled harnesses")
     p_link.add_argument("--force", action="store_true", help="Replace non-symlink paths if present")
@@ -854,8 +1207,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "status":
             print_status(config)
         elif args.command == "sync":
+            reports = []
             for plugin in config["plugins"]:
-                clone_or_update_plugin(plugin, plugins_root, do_update_submodules=args.update_submodules)
+                reports.append(
+                    clone_or_update_plugin(
+                        plugin,
+                        plugins_root,
+                        do_update_submodules=args.update_submodules,
+                        auto_confirm=args.yes,
+                        no_push=args.no_push,
+                    )
+                )
+            print(json.dumps(reports, indent=2))
         elif args.command == "link":
             report = link_harnesses(config, force=args.force)
             print(json.dumps(report, indent=2))

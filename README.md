@@ -20,9 +20,9 @@ Governor keeps one canonical Git checkout of every plugin under `$HOME/.agents/p
 
 Running multiple AI coding harnesses on the same workstation usually devolves into duplicate clones, broken cache symlinks, and stale Git submodules. Governor solves this with four rules:
 
-1. **One canonical source tree:** Every plugin is cloned once into `$HOME/.agents/plugins/<directory>` and follows its remote default branch with fast-forward-only Git updates. Unexpected local edits are refused instead of silently overwritten.
-2. **Declarative TOML or JSON config:** Copy `governor.example.toml` to `governor.toml` (gitignored) and declare your plugins, submodule checks, build/test commands, and target harnesses.
-3. **Submodule awareness:** `governor status` inspects `.gitmodules` and compares recorded commits against upstream remote `HEAD`; `governor sync --update-submodules` fast-forwards tracked submodules on demand.
+1. **One canonical source tree:** Every plugin is cloned once into `$HOME/.agents/plugins/<directory>` and follows its remote default branch. `governor sync` detects local uncommitted/unpushed work, remote-ahead commits, and diverged branches instead of silently overwriting local edits.
+2. **Declarative TOML or JSON config:** Copy `governor.example.toml` to `governor.toml` (gitignored) and declare your plugins (including `manage_only` repositories such as Governor itself), submodule checks, build/test commands, and target harnesses.
+3. **Submodule awareness:** `governor status` inspects `.gitmodules` and compares recorded commits against upstream policy; `governor sync` can refresh `latest-tag` submodule pins and update `submodule_pin_file` metadata automatically.
 4. **Safe symlinks & idempotent installs:** `governor link` creates or repairs symlinks across harnesses (refusing to clobber non-symlink directories unless `--force` is passed) and retires obsolete link names cleanly.
 
 ## How Skills Are Managed
@@ -61,7 +61,7 @@ python3 "$HOME/.agents/plugins/governor/governor.py" deploy
 | Command | What it does |
 | :--- | :--- |
 | `governor status` | Shows each plugin's checked-out commit, package path, and submodule drift against remote `HEAD`. |
-| `governor sync [--update-submodules]` | Clones missing repos or fast-forwards clean checkouts to their remote default branch. Add `--update-submodules` to advance tracked submodules. |
+| `governor sync [--update-submodules] [--yes] [--no-push]` | Clones missing repos, fast-forwards remote-ahead checkouts, refreshes `latest-tag` submodule pins, and offers a single-line y/n publish flow for local work (commit, semver tag, push). Diverged repos are flagged and skipped untouched. Add `--update-submodules` to advance `HEAD`-policy submodules. `--yes` auto-confirms publishes; `--no-push` only detects and reports. |
 | `governor link [--force]` | Creates/repairs symlinks for Hermes, Antigravity CLI, and (if enabled) Antigravity IDE skills, and removes configured obsolete links. |
 | `governor deploy [--no-install] [--update-submodules] [--force]` | Runs `sync` -> build/verify -> `link` -> harness install/enable checks -> structure verification. |
 | `governor verify [--skip-tests]` | Validates plugin manifests, required runtime files, submodule state, and test commands. |
@@ -74,9 +74,21 @@ See [`governor.example.toml`](governor.example.toml) for the full schema:
 - `plugins_root`: Canonical directory for plugin checkouts (default `"$HOME/.agents/plugins"`).
 - `allowed_git_prefixes`: Optional allowlist of repository URL prefixes (e.g. `["https://github.com/"]`).
 - `[harnesses.<name>]`: Per-harness `enabled`, target directory, CLI name, `mode` (`"symlink"`, `"local-package"`, `"marketplace"`, `"skill-symlink"`), and optional `remove_obsolete_links`.
-- `[[plugins]]`: Plugin `id`, `display_name`, `repository`, `directory`, `package_path`, `harnesses`, `check_submodules`, `verify_commands`, optional `[plugins.submodule_policy]`, optional `[plugins.pnpm]`, and optional `[plugins.pi_mcp]`.
-- `verify_commands` entries may be argv lists or tables with `cwd`, `argv`, and optional `expect_stdout`; a missing expected output line fails verification. Commands that run `uv` or Python executables have inherited `VIRTUAL_ENV`, `PYTHONPATH`, and `PYTHONHOME` removed so plugin environments cannot be shadowed by a harness runtime.
-- `[plugins.submodule_policy]`: Optional per-submodule policy map. Use `"skip"` for intentionally pinned modules, or a tag, branch, or 40-character commit SHA to compare against that reference. `--update-submodules` leaves pinned modules untouched.
+- `[[plugins]]`: Plugin `id`, `display_name`, `repository`, `directory`, `package_path`, `harnesses`, `check_submodules`, `verify_commands`, optional `manage_only`, optional `submodule_pin_file`, optional `[plugins.submodule_policy]`, optional `[plugins.pnpm]`, and optional `[plugins.pi_mcp]`.
+- `manage_only = true`: The repository participates in `sync`/`status` but is skipped by harness linking, installation, and package/skills structure verification. Use it for repositories such as Governor itself.
+- `verify_commands` entries may be argv lists or tables with `cwd`, `argv`, and optional `expect_stdout` or `expect_stdout_regex`; a missing expected output line/regex fails verification. Commands that run `uv` or Python executables have inherited `VIRTUAL_ENV`, `PYTHONPATH`, and `PYTHONHOME` removed so plugin environments cannot be shadowed by a harness runtime.
+- `[plugins.submodule_policy]`: Optional per-submodule policy map. Use `"skip"` for intentionally pinned modules, `"latest-tag"` to resolve the highest stable semver tag from the submodule remote, or a tag, branch, or 40-character commit SHA to compare against that reference. With `latest-tag`, `sync` checks out the newest tag and updates `submodule_pin_file` (for example `"upstream-pins.json"`) entries keyed by submodule basename. `--update-submodules` leaves pinned modules untouched.
+
+## Sync behavior
+
+For each configured repository, `sync` fetches origin and classifies state before changing anything:
+
+- **synced:** no local work and no remote-ahead commits.
+- **remote ahead:** clean checkout is fast-forwarded to `origin/<default-branch>`.
+- **local work:** uncommitted files, unpushed commits, or unpushed tags. On a TTY, Governor prints one line such as `spec-bbq: 2 changed file(s), 1 unpushed commit(s) -> commit, tag v0.8.2, push? [y/N]`. `y` stages changes, commits `chore: sync local changes` if needed, creates the next annotated semver tag, and pushes the branch plus tags. `n` skips the repo and continues. Non-interactive runs only report pending work.
+- **diverged:** local commits and remote-ahead commits both exist. Governor prints `DIVERGED` and skips the repository without merging, committing, tagging, or pushing; the rest of the fleet still syncs.
+
+Semver tag cadence uses Conventional Commits since the latest tag on the 0.x line: breaking (`!`/`BREAKING CHANGE`) or `feat` bumps the minor version (`v0.x.0`), other changes bump the patch version (`v0.x.y`); from 1.0 a breaking change bumps major and `feat` bumps minor.
 
 ## Testing
 

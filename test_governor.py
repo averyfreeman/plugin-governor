@@ -406,5 +406,289 @@ class GovernorHarnessInstallTests(unittest.TestCase):
         self.assertEqual(expanded, ["run", "/Users/demo/.agents/plugins/spec-bbq/cmd/spec-bbq"])
 
 
+def run_git(repo: Path, *args: str) -> str:
+    result = subprocess.run(["git", *args], cwd=repo, text=True, capture_output=True, check=False)
+    if result.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed: {result.stdout}{result.stderr}")
+    return result.stdout
+
+
+def init_git_repo(path: Path, *, bare: bool = False) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    args = ["init", "--bare"] if bare else ["init", "-b", "main"]
+    subprocess.run(["git", *args, str(path)], check=True, capture_output=True, text=True)
+    if not bare:
+        run_git(path, "config", "user.email", "test@example.com")
+        run_git(path, "config", "user.name", "Test User")
+    return path
+
+
+def make_seed_repo(root: Path, name: str = "demo") -> tuple[Path, Path]:
+    origin = init_git_repo(root / f"{name}-origin.git", bare=True)
+    seed = init_git_repo(root / f"{name}-seed")
+    (seed / "README.md").write_text("seed\n", encoding="utf-8")
+    run_git(seed, "add", "-A")
+    run_git(seed, "commit", "-m", "chore: initial")
+    run_git(seed, "tag", "-a", "v0.1.0", "-m", "v0.1.0")
+    run_git(seed, "remote", "add", "origin", str(origin))
+    run_git(seed, "push", "-u", "origin", "main")
+    run_git(seed, "push", "origin", "refs/tags/v0.1.0")
+    return origin, seed
+
+
+def sync_test_plugin(origin: Path, root: Path) -> tuple[dict, Path]:
+    plugins_root = root / "plugins"
+    plugin = {
+        "id": "demo",
+        "directory": "demo",
+        "package_path": ".",
+        "repository": str(origin),
+        "harnesses": ["hermes"],
+        "check_submodules": False,
+        "generated_paths": [],
+        "verify_commands": [],
+    }
+    return plugin, plugins_root
+
+
+class GovernorSyncTests(unittest.TestCase):
+    def test_sync_fast_forwards_clean_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            origin, seed = make_seed_repo(root)
+            plugin, plugins_root = sync_test_plugin(origin, root)
+            first = governor.clone_or_update_plugin(plugin, plugins_root)
+            self.assertEqual(first["status"], "synced")
+            (seed / "next.txt").write_text("next\n", encoding="utf-8")
+            run_git(seed, "add", "-A")
+            run_git(seed, "commit", "-m", "docs: next")
+            run_git(seed, "push", "origin", "main")
+            second = governor.clone_or_update_plugin(plugin, plugins_root)
+            self.assertEqual(second["status"], "fast-forwarded")
+            repo = plugins_root / "demo"
+            self.assertEqual(run_git(repo, "rev-parse", "HEAD").strip(), run_git(seed, "rev-parse", "HEAD").strip())
+
+    def test_sync_publishes_on_confirmation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            origin, seed = make_seed_repo(root)
+            plugin, plugins_root = sync_test_plugin(origin, root)
+            governor.clone_or_update_plugin(plugin, plugins_root)
+            repo = plugins_root / "demo"
+            (repo / "local.txt").write_text("local\n", encoding="utf-8")
+            with mock.patch("builtins.input", return_value="y"):
+                report = governor.clone_or_update_plugin(plugin, plugins_root, interactive=True)
+            self.assertEqual(report["action"], "published")
+            self.assertEqual(report["tag"], "v0.1.1")
+            origin_tag = subprocess.run(
+                ["git", "--git-dir", str(origin), "rev-parse", "refs/tags/v0.1.1"],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(origin_tag.returncode, 0)
+            # seed has not fetched the new tag, so verify through a fresh clone of origin.
+            verifier = root / "verifier"
+            subprocess.run(["git", "clone", str(origin), str(verifier)], check=True, capture_output=True, text=True)
+            self.assertEqual(run_git(verifier, "rev-parse", "refs/tags/v0.1.1^{}").strip(), run_git(repo, "rev-parse", "HEAD").strip())
+
+    def test_sync_skips_when_confirmation_declined(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            origin, seed = make_seed_repo(root)
+            plugin, plugins_root = sync_test_plugin(origin, root)
+            governor.clone_or_update_plugin(plugin, plugins_root)
+            repo = plugins_root / "demo"
+            (repo / "local.txt").write_text("local\n", encoding="utf-8")
+            with mock.patch("builtins.input", return_value="n"):
+                report = governor.clone_or_update_plugin(plugin, plugins_root, interactive=True)
+            self.assertEqual(report["action"], "skipped")
+            self.assertIn("?? local.txt", run_git(repo, "status", "--porcelain"))
+            self.assertEqual(
+                run_git(repo, "rev-parse", "HEAD").strip(),
+                run_git(seed, "rev-parse", "HEAD").strip(),
+            )
+
+    def test_sync_diverged_is_skipped_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            origin, seed = make_seed_repo(root)
+            plugin, plugins_root = sync_test_plugin(origin, root)
+            governor.clone_or_update_plugin(plugin, plugins_root)
+            repo = plugins_root / "demo"
+            (repo / "local.txt").write_text("local\n", encoding="utf-8")
+            run_git(repo, "add", "-A")
+            run_git(repo, "commit", "-m", "feat: local change")
+            local_head = run_git(repo, "rev-parse", "HEAD").strip()
+            (seed / "remote.txt").write_text("remote\n", encoding="utf-8")
+            run_git(seed, "add", "-A")
+            run_git(seed, "commit", "-m", "feat: remote change")
+            run_git(seed, "push", "origin", "main")
+            remote_head = run_git(seed, "rev-parse", "HEAD").strip()
+            report = governor.clone_or_update_plugin(plugin, plugins_root, interactive=True)
+            self.assertEqual(report["status"], "diverged")
+            self.assertEqual(report["action"], "skipped")
+            self.assertEqual(run_git(repo, "rev-parse", "HEAD").strip(), local_head)
+            origin_head = subprocess.run(
+                ["git", "--git-dir", str(origin), "rev-parse", "refs/heads/main"],
+                text=True, capture_output=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(origin_head, remote_head)
+
+    def test_semver_cadence(self):
+        self.assertEqual(governor.next_semver_tag("v0.2.0", ["feat: add sync"]), "v0.3.0")
+        self.assertEqual(governor.next_semver_tag("v0.2.0", ["fix: correct bug"]), "v0.2.1")
+        self.assertEqual(governor.next_semver_tag("v0.2.0", ["feat!: drop overlay"]), "v0.3.0")
+        self.assertEqual(governor.next_semver_tag("v0.2.0", ["chore: cleanup\n\nBREAKING CHANGE: removed"]), "v0.3.0")
+        self.assertEqual(governor.next_semver_tag("v1.2.3", ["feat!: major"]), "v2.0.0")
+        self.assertEqual(governor.next_semver_tag("v1.2.3", ["feat: minor"]), "v1.3.0")
+        self.assertEqual(governor.next_semver_tag("v1.2.3", ["docs: patch"]), "v1.2.4")
+
+    def test_latest_tag_submodule_refresh_updates_pin_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            kit_origin = init_git_repo(root / "kit-origin.git", bare=True)
+            kit_seed = init_git_repo(root / "kit-seed")
+            (kit_seed / "extension.yml").write_text("speckit_version: '>= 0.1.0'\n", encoding="utf-8")
+            run_git(kit_seed, "add", "-A")
+            run_git(kit_seed, "commit", "-m", "chore: v1.0.0")
+            v100 = run_git(kit_seed, "rev-parse", "HEAD").strip()
+            run_git(kit_seed, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
+            run_git(kit_seed, "remote", "add", "origin", str(kit_origin))
+            run_git(kit_seed, "push", "-u", "origin", "main")
+            run_git(kit_seed, "push", "origin", "refs/tags/v1.0.0")
+            for version in ("1.2.0", "1.10.0"):
+                (kit_seed / "extension.yml").write_text(f"speckit_version: '>= {version}'\n", encoding="utf-8")
+                run_git(kit_seed, "add", "-A")
+                run_git(kit_seed, "commit", "-m", f"chore: v{version}")
+                run_git(kit_seed, "tag", "-a", f"v{version}", "-m", f"v{version}")
+                run_git(kit_seed, "push", "origin", "main")
+                run_git(kit_seed, "push", "origin", f"refs/tags/v{version}")
+            v1100 = run_git(kit_seed, "rev-parse", "HEAD").strip()
+
+            origin = init_git_repo(root / "demo-origin.git", bare=True)
+            seed = init_git_repo(root / "demo-seed")
+            run_git(seed, "config", "protocol.file.allow", "always")
+            subprocess.run(
+                ["git", "-c", "protocol.file.allow=always", "submodule", "add", str(kit_origin), "upstream/spec-kit-official"],
+                cwd=seed, check=True, capture_output=True, text=True,
+            )
+            sub_dir = seed / "upstream" / "spec-kit-official"
+            run_git(sub_dir, "checkout", "--detach", v100)
+            run_git(seed, "add", "-A")
+            run_git(seed, "commit", "-m", "chore: pin v1.0.0")
+            (seed / "upstream-pins.json").write_text(
+                json.dumps(
+                    {
+                        "spec-kit-official": {
+                            "url": str(kit_origin),
+                            "ref": "v1.0.0",
+                            "commit": v100,
+                        }
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            run_git(seed, "add", "-A")
+            run_git(seed, "commit", "-m", "chore: add pins")
+            run_git(seed, "tag", "-a", "v0.1.0", "-m", "v0.1.0")
+            run_git(seed, "remote", "add", "origin", str(origin))
+            run_git(seed, "push", "-u", "origin", "main")
+            run_git(seed, "push", "origin", "refs/tags/v0.1.0")
+
+            plugins_root = root / "plugins"
+            repo = plugins_root / "demo"
+            subprocess.run(
+                ["git", "-c", "protocol.file.allow=always", "clone", "--recurse-submodules", str(origin), str(repo)],
+                check=True, capture_output=True, text=True,
+            )
+            run_git(repo, "config", "user.email", "test@example.com")
+            run_git(repo, "config", "user.name", "Test User")
+            run_git(repo, "config", "protocol.file.allow", "always")
+            run_git(repo / "upstream" / "spec-kit-official", "config", "protocol.file.allow", "always")
+            plugin = {
+                "id": "demo",
+                "directory": "demo",
+                "package_path": ".",
+                "repository": str(origin),
+                "harnesses": [],
+                "check_submodules": True,
+                "submodule_policy": {"upstream/spec-kit-official": "latest-tag"},
+                "submodule_pin_file": "upstream-pins.json",
+                "generated_paths": [],
+                "verify_commands": [],
+            }
+            report = governor.clone_or_update_plugin(plugin, plugins_root, no_push=True)
+            self.assertEqual(report["status"], "local-changes")
+            self.assertEqual(report["action"], "pending")
+            sub_head = run_git(repo / "upstream" / "spec-kit-official", "rev-parse", "HEAD").strip()
+            self.assertEqual(sub_head, v1100)
+            pins = json.loads((repo / "upstream-pins.json").read_text(encoding="utf-8"))
+            self.assertEqual(pins["spec-kit-official"]["ref"], "v1.10.0")
+            self.assertEqual(pins["spec-kit-official"]["commit"], v1100)
+
+    def test_manage_only_skips_structure_and_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hermes_dir = root / "hermes"
+            config = {
+                "plugins_root": str(root / "plugins"),
+                "harnesses": {
+                    "hermes": {
+                        "enabled": True,
+                        "plugins_dir": str(hermes_dir),
+                        "mode": "symlink",
+                    }
+                },
+                "plugins": [
+                    {
+                        "id": "governor",
+                        "directory": "governor",
+                        "package_path": ".",
+                        "repository": "https://github.com/example/governor.git",
+                        "harnesses": ["hermes"],
+                        "manage_only": True,
+                    }
+                ],
+            }
+            self.assertEqual(governor.verify_plugin_structure(config["plugins"][0], root / "plugins"), 0)
+            report = governor.link_harnesses(config)
+            self.assertEqual(report["hermes"], [])
+            self.assertFalse((hermes_dir / "governor").exists())
+            catalog = governor.codex_catalog_document(
+                {
+                    "plugins_root": str(root / "plugins"),
+                    "harnesses": {"codex": {"enabled": True}},
+                    "plugins": [{**config["plugins"][0], "harnesses": ["codex"]}],
+                }
+            )
+            self.assertEqual(catalog["plugins"], [])
+
+    def test_expect_stdout_regex_support(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            governor.run_manifest_commands(
+                [
+                    {
+                        "argv": [sys.executable, "-c", "print('specify 1.5.9')"],
+                        "expect_stdout_regex": r"^specify \d+\.\d+\.\d+",
+                    }
+                ],
+                root,
+                root,
+            )
+            with self.assertRaises(governor.GovernorError):
+                governor.run_manifest_commands(
+                    [
+                        {
+                            "argv": [sys.executable, "-c", "print('specify dev')"],
+                            "expect_stdout_regex": r"^specify \d+\.\d+\.\d+",
+                        }
+                    ],
+                    root,
+                    root,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
