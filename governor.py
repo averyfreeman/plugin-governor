@@ -460,34 +460,6 @@ def assert_clean_repo(repo: Path) -> None:
         raise GovernorError(f"Refusing to update a modified plugin checkout at {repo}:\n{status}")
 
 
-def repo_overlay(plugin: dict[str, Any]) -> tuple[Path | None, str | None]:
-    overlay_name = plugin.get("overlay")
-    if not overlay_name:
-        return None, None
-    overlay = relative_path(GOVERNOR_ROOT, overlay_name, "Plugin overlay", GOVERNOR_ROOT)
-    if not overlay.is_file():
-        raise GovernorError(f"Required plugin overlay is missing: {overlay}")
-    return overlay, overlay.read_text(encoding="utf-8")
-
-
-def reset_expected_overlay(repo: Path, plugin: dict[str, Any]) -> None:
-    overlay_path, overlay_text = repo_overlay(plugin)
-    if not overlay_path or overlay_text is None:
-        return
-    current = git_output(repo, "diff", "--binary", "HEAD")
-    if not current:
-        return
-    if current != overlay_text:
-        raise GovernorError(f"{repo} has local edits beyond the managed overlay. Review before syncing.")
-    run_command(["git", "apply", "--reverse", str(overlay_path)], repo)
-
-
-def apply_expected_overlay(repo: Path, plugin: dict[str, Any]) -> None:
-    overlay_path, _ = repo_overlay(plugin)
-    if overlay_path:
-        run_command(["git", "apply", str(overlay_path)], repo)
-
-
 def repo_directory(plugin: dict[str, Any], plugins_root: Path) -> Path:
     return relative_path(plugins_root, plugin["directory"], "Plugin checkout", plugins_root)
 

@@ -536,7 +536,7 @@ class GovernorSyncTests(unittest.TestCase):
     def test_semver_cadence(self):
         self.assertEqual(governor.next_semver_tag("v0.2.0", ["feat: add sync"]), "v0.3.0")
         self.assertEqual(governor.next_semver_tag("v0.2.0", ["fix: correct bug"]), "v0.2.1")
-        self.assertEqual(governor.next_semver_tag("v0.2.0", ["feat!: drop overlay"]), "v0.3.0")
+        self.assertEqual(governor.next_semver_tag("v0.2.0", ["feat!: drop legacy feature"]), "v0.3.0")
         self.assertEqual(governor.next_semver_tag("v0.2.0", ["chore: cleanup\n\nBREAKING CHANGE: removed"]), "v0.3.0")
         self.assertEqual(governor.next_semver_tag("v1.2.3", ["feat!: major"]), "v2.0.0")
         self.assertEqual(governor.next_semver_tag("v1.2.3", ["feat: minor"]), "v1.3.0")
