@@ -938,14 +938,25 @@ class GovernorWorkflowContractTests(unittest.TestCase):
         context_md = repo_root / "CONTEXT.md"
         blueprint_md = repo_root / "docs" / "blueprints" / "README.md"
         astro_cfg = repo_root / "site" / "astro.config.mjs"
+        pages_yml = repo_root / ".github" / "workflows" / "pages.yml"
         self.assertTrue(context_md.is_file(), "CONTEXT.md must exist")
         self.assertTrue(blueprint_md.is_file(), "docs/blueprints/README.md must exist")
         self.assertTrue(astro_cfg.is_file(), "site/astro.config.mjs must exist")
+        self.assertTrue(pages_yml.is_file(), ".github/workflows/pages.yml must exist")
 
         astro_text = astro_cfg.read_text(encoding="utf-8")
         self.assertIn("https://averyfreeman.github.io", astro_text)
         self.assertIn("/plugin-governor", astro_text)
         self.assertIn("passthroughImageService", astro_text)
+
+        pages_text = pages_yml.read_text(encoding="utf-8")
+        for token in (
+            "actions/upload-pages-artifact@v3",
+            "actions/deploy-pages@v4",
+            "site/pnpm-lock.yaml",
+            "site/dist",
+        ):
+            self.assertIn(token, pages_text)
 
         tree = ast.parse((repo_root / "governor.py").read_text(encoding="utf-8"))
         public_nodes = [
