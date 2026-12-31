@@ -15,7 +15,6 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-
 GOVERNOR_ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = GOVERNOR_ROOT / "governor.toml"
 
@@ -25,12 +24,33 @@ class GovernorError(RuntimeError):
 
 
 def expand_path(value: str | Path) -> Path:
+    """Expand ``$HOME``, environment variables, and ``~`` into an absolute path.
+
+    Args:
+        value: Path string or ``Path`` object to expand.
+
+    Returns:
+        Resolved absolute ``Path``.
+    """
     text = str(value).replace("$HOME", str(Path.home()))
     text = os.path.expandvars(text)
     return Path(text).expanduser().resolve()
 
 
 def require_inside(root: Path, candidate: Path, label: str) -> Path:
+    """Ensure a candidate path resolves inside an allowed root directory.
+
+    Args:
+        root: Boundary directory that must contain ``candidate``.
+        candidate: Path to validate.
+        label: Human-readable path description used in error messages.
+
+    Returns:
+        Resolved ``Path`` inside ``root``.
+
+    Raises:
+        GovernorError: If ``candidate`` escapes ``root``.
+    """
     root = root.resolve()
     resolved = candidate.expanduser().resolve()
     try:
@@ -41,6 +61,20 @@ def require_inside(root: Path, candidate: Path, label: str) -> Path:
 
 
 def relative_path(base: Path, value: str, label: str, root: Path) -> Path:
+    """Resolve a relative or absolute path against ``base`` inside ``root``.
+
+    Args:
+        base: Base directory used when ``value`` is relative.
+        value: Relative or absolute path string.
+        label: Human-readable path description used in error messages.
+        root: Boundary directory that must contain the resolved path.
+
+    Returns:
+        Resolved ``Path`` verified to reside inside ``root``.
+
+    Raises:
+        GovernorError: If the resolved path escapes ``root``.
+    """
     candidate = Path(value).expanduser()
     if not candidate.is_absolute():
         candidate = base / candidate
@@ -48,11 +82,35 @@ def relative_path(base: Path, value: str, label: str, root: Path) -> Path:
 
 
 def resolve_plugins_root(config: dict[str, Any]) -> Path:
+    """Return the expanded ``plugins_root`` directory from a Governor config.
+
+    Args:
+        config: Parsed Governor configuration dictionary.
+
+    Returns:
+        Resolved ``Path`` to the canonical plugins checkout root.
+    """
     raw = config.get("plugins_root", "$HOME/.agents/plugins")
     return expand_path(raw)
 
 
 def load_config(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
+    """Load and validate a Governor TOML or JSON configuration manifest.
+
+    Validates schema version 2, unique plugin ids, required repository URLs,
+    ``allowed_git_prefixes``, absence of pinned branch/commit keys, non-colliding
+    ``legacy_ids``, and valid harness ``obsolete_marketplaces`` lists.
+
+    Args:
+        path: Path to a ``.toml`` or ``.json`` Governor manifest file.
+
+    Returns:
+        Validated configuration dictionary.
+
+    Raises:
+        GovernorError: If the file is missing, unreadable, malformed, or fails
+            schema validation.
+    """
     path = Path(path).expanduser()
     if not path.is_file():
         raise GovernorError(
@@ -117,10 +175,30 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
 
 
 def command_text(argv: list[str]) -> str:
+    """Format an argument vector as a shell-quoted command string.
+
+    Args:
+        argv: Command and arguments sequence.
+
+    Returns:
+        Shell-escaped command string.
+    """
     return shlex.join([str(item) for item in argv])
 
 
 def command_environment(argv: list[str]) -> dict[str, str]:
+    """Build a sanitized environment dictionary for subprocess execution.
+
+    For ``uv`` and ``python*`` executables, strips ``VIRTUAL_ENV``,
+    ``PYTHONPATH``, and ``PYTHONHOME`` and sets ``PYTHONNOUSERSITE=1`` so plugin
+    commands are not shadowed by an outer harness environment.
+
+    Args:
+        argv: Command argument vector whose first element selects isolation.
+
+    Returns:
+        Environment mapping suitable for ``subprocess.run``.
+    """
     environment = os.environ.copy()
     executable = Path(argv[0]).name if argv else ""
     if executable == "uv" or executable.startswith("python"):
@@ -140,6 +218,24 @@ def run_command(
     timeout: int | None = None,
     env_extra: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Execute a subprocess command in ``cwd`` with isolated Python env rules.
+
+    Args:
+        argv: Command and arguments to execute.
+        cwd: Working directory for the command.
+        check: Raise ``GovernorError`` when the exit code is non-zero.
+        capture: Capture ``stdout`` and ``stderr`` instead of inheriting streams.
+        timeout: Optional timeout in seconds.
+        env_extra: Optional extra environment variables merged into the process
+            environment.
+
+    Returns:
+        Completed subprocess result.
+
+    Raises:
+        GovernorError: If the command cannot start, times out, or exits non-zero
+            when ``check`` is ``True``.
+    """
     print(f"$ (cd {cwd} && {command_text(argv)})", file=sys.stderr)
     try:
         environment = command_environment(argv)
@@ -166,11 +262,35 @@ def run_command(
 
 
 def git_output(repo: Path, *args: str, check: bool = True) -> str:
+    """Run a ``git`` subcommand inside ``repo`` and return captured stdout.
+
+    Args:
+        repo: Path to the Git working tree.
+        *args: Arguments passed to ``git``.
+        check: Raise ``GovernorError`` when ``git`` exits non-zero.
+
+    Returns:
+        Captured standard output text (empty string if none).
+
+    Raises:
+        GovernorError: If ``git`` fails and ``check`` is ``True``.
+    """
     result = run_command(["git", *args], repo, check=check, capture=True)
     return result.stdout or ""
 
 
 def parse_default_branch(output: str) -> str:
+    """Parse the default branch name from ``git ls-remote --symref origin HEAD``.
+
+    Args:
+        output: Raw stdout returned by ``git ls-remote --symref origin HEAD``.
+
+    Returns:
+        Short branch name (for example ``main``).
+
+    Raises:
+        GovernorError: If no ``refs/heads/<branch>`` symbolic HEAD line is found.
+    """
     match = re.search(r"^ref:\s+refs/heads/([^\s]+)\s+HEAD$", output, re.MULTILINE)
     if not match:
         raise GovernorError("Cannot determine the repository default branch")
@@ -178,18 +298,55 @@ def parse_default_branch(output: str) -> str:
 
 
 def default_branch(repo: Path) -> str:
+    """Query ``origin`` to determine the default branch of ``repo``.
+
+    Args:
+        repo: Path to the local Git repository.
+
+    Returns:
+        Default branch name advertised by ``origin``.
+
+    Raises:
+        GovernorError: If the remote symref cannot be queried or parsed.
+    """
     return parse_default_branch(git_output(repo, "ls-remote", "--symref", "origin", "HEAD"))
 
 
 def parse_submodule_status(output: str) -> list[str]:
+    """Extract dirty, uninitialized, or conflicted lines from submodule status.
+
+    Args:
+        output: Raw stdout from ``git submodule status``.
+
+    Returns:
+        List of status lines beginning with ``-``, ``+``, or ``U``.
+    """
     return [line for line in output.splitlines() if line and line[0] in "-+U"]
 
 
 def compute_submodule_drift(entries: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Filter submodule status entries whose recorded and remote commits differ.
+
+    Args:
+        entries: Dictionaries containing ``path``, ``recorded``, and ``remote`` keys.
+
+    Returns:
+        Subset of ``entries`` where ``recorded != remote``.
+    """
     return [item for item in entries if item.get("recorded") != item.get("remote")]
 
 
 def submodule_expectation(plugin: dict[str, Any], sub_path: str) -> str | None:
+    """Return the configured tracking policy for a submodule path.
+
+    Args:
+        plugin: Plugin configuration dictionary.
+        sub_path: Relative submodule path inside the plugin repository.
+
+    Returns:
+        ``None`` when policy is ``"skip"``, otherwise the configured policy string
+        (such as ``"latest-tag"``, a ref, or a 40-char SHA), defaulting to ``"HEAD"``.
+    """
     policy = plugin.get("submodule_policy", {}).get(sub_path)
     if policy == "skip":
         return None
@@ -197,6 +354,18 @@ def submodule_expectation(plugin: dict[str, Any], sub_path: str) -> str | None:
 
 
 def resolve_remote_ref(repo: Path, ref: str) -> str:
+    """Resolve a remote ref, tag, branch, or full commit SHA on ``origin``.
+
+    Args:
+        repo: Path to the Git repository (or submodule checkout).
+        ref: ``"HEAD"``, tag name, branch name, or 40-character hexadecimal SHA.
+
+    Returns:
+        Resolved 40-character commit SHA string.
+
+    Raises:
+        GovernorError: If ``ref`` cannot be resolved from ``origin``.
+    """
     if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
         return ref.lower()
     if ref == "HEAD":
@@ -219,6 +388,14 @@ SEMVER_TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 
 
 def parse_semver_tag(tag: str) -> tuple[int, int, int] | None:
+    """Parse a stable semantic version tag such as ``v1.2.3`` or ``1.2.3``.
+
+    Args:
+        tag: Tag string to parse.
+
+    Returns:
+        ``(major, minor, patch)`` tuple if valid, otherwise ``None``.
+    """
     match = SEMVER_TAG_RE.match(tag.strip())
     if not match:
         return None
@@ -226,6 +403,15 @@ def parse_semver_tag(tag: str) -> tuple[int, int, int] | None:
 
 
 def remote_tag_entries(repo: Path) -> dict[str, dict[str, str]]:
+    """List tag object SHAs and peeled commit SHAs from ``origin``.
+
+    Args:
+        repo: Path to the local Git repository.
+
+    Returns:
+        Mapping from tag name to a dictionary with optional ``"ref"`` and
+        ``"peeled"`` commit SHA keys.
+    """
     output = git_output(repo, "ls-remote", "--tags", "origin", check=False)
     entries: dict[str, dict[str, str]] = {}
     for line in output.splitlines():
@@ -248,6 +434,15 @@ def remote_tag_entries(repo: Path) -> dict[str, dict[str, str]]:
 
 
 def remote_tags(repo: Path) -> dict[str, str]:
+    """Return a map of remote tag names to their primary object SHAs.
+
+    Args:
+        repo: Path to the local Git repository.
+
+    Returns:
+        Dictionary mapping tag name to remote SHA (preferring ``"ref"`` over
+        ``"peeled"``).
+    """
     result: dict[str, str] = {}
     for name, entry in remote_tag_entries(repo).items():
         sha = entry.get("ref") or entry.get("peeled")
@@ -257,6 +452,15 @@ def remote_tags(repo: Path) -> dict[str, str]:
 
 
 def latest_remote_tag(repo: Path) -> tuple[str, str] | None:
+    """Find the highest stable semver tag on ``origin`` and its commit SHA.
+
+    Args:
+        repo: Path to the local Git repository or submodule.
+
+    Returns:
+        ``(tag_name, commit_sha)`` tuple (preferring peeled commit SHAs), or
+        ``None`` if no stable semver tags exist on ``origin``.
+    """
     candidates: list[tuple[tuple[int, int, int], str, str]] = []
     for name, entry in remote_tag_entries(repo).items():
         parsed = parse_semver_tag(name)
@@ -271,6 +475,14 @@ def latest_remote_tag(repo: Path) -> tuple[str, str] | None:
 
 
 def local_tag_refs(repo: Path) -> dict[str, str]:
+    """Return a mapping of local Git tag names to their resolved object SHAs.
+
+    Args:
+        repo: Path to the local Git repository.
+
+    Returns:
+        Dictionary mapping each local tag name to ``git rev-parse <tag>``.
+    """
     names = [
         line.strip()
         for line in git_output(repo, "for-each-ref", "--format=%(refname:short)", "refs/tags").splitlines()
@@ -280,12 +492,31 @@ def local_tag_refs(repo: Path) -> dict[str, str]:
 
 
 def commit_messages_since(repo: Path, latest_tag: str | None) -> list[str]:
+    """Collect full commit messages from ``latest_tag`` up to ``HEAD``.
+
+    Args:
+        repo: Path to the local Git repository.
+        latest_tag: Starting tag reference, or ``None`` to inspect all commits
+            reachable from ``HEAD``.
+
+    Returns:
+        List of stripped commit message bodies.
+    """
     revision_range = f"{latest_tag}..HEAD" if latest_tag else "HEAD"
     output = git_output(repo, "log", "--format=%B%x00", revision_range, check=False)
     return [chunk.strip() for chunk in output.split("\x00") if chunk.strip()]
 
 
 def commit_bump_level(messages: list[str]) -> str:
+    """Infer the Conventional Commits bump level from commit messages.
+
+    Args:
+        messages: List of commit message bodies.
+
+    Returns:
+        ``"major"`` if any commit is breaking, ``"minor"`` if any commit starts
+        with ``feat``, or ``"patch"`` otherwise.
+    """
     level = "patch"
     for message in messages:
         lines = message.splitlines()
@@ -301,6 +532,21 @@ def commit_bump_level(messages: list[str]) -> str:
 
 
 def next_semver_tag(latest_tag: str | None, messages: list[str]) -> str:
+    """Compute the next ``vX.Y.Z`` tag from the latest tag and commit messages.
+
+    On the ``0.x`` line, breaking changes bump the minor version rather than
+    major. When ``latest_tag`` is ``None``, returns ``"v0.1.0"``.
+
+    Args:
+        latest_tag: Previous semantic version tag, or ``None``.
+        messages: Commit messages since ``latest_tag``.
+
+    Returns:
+        Next semantic version tag string prefixed with ``v``.
+
+    Raises:
+        GovernorError: If ``latest_tag`` is not a valid semver string.
+    """
     if latest_tag is None:
         return "v0.1.0"
     parsed = parse_semver_tag(latest_tag)
@@ -318,6 +564,14 @@ def next_semver_tag(latest_tag: str | None, messages: list[str]) -> str:
 
 
 def latest_local_tag(repo: Path) -> str | None:
+    """Return the highest stable semver tag present locally in ``repo``.
+
+    Args:
+        repo: Path to the local Git repository.
+
+    Returns:
+        Highest semver tag name, or ``None`` if no semver tags exist locally.
+    """
     candidates = [
         (parsed, name)
         for name in local_tag_refs(repo)
@@ -331,6 +585,17 @@ def latest_local_tag(repo: Path) -> str | None:
 def check_submodule_updates(
     repo: Path, plugin: dict[str, Any] | None = None
 ) -> list[dict[str, str]]:
+    """Inspect ``.gitmodules`` and report submodules behind their policy target.
+
+    Args:
+        repo: Path to the parent Git repository.
+        plugin: Optional plugin configuration dictionary providing
+            ``submodule_policy`` overrides.
+
+    Returns:
+        List of drift dictionaries (``path``, ``recorded``, ``remote``) for
+        submodules that do not match their expected remote commit.
+    """
     if not (repo / ".gitmodules").is_file():
         return []
     status_out = git_output(repo, "submodule", "status")
@@ -366,6 +631,26 @@ def check_submodule_updates(
 def refresh_latest_tag_submodules(
     repo: Path, plugin: dict[str, Any], paths: list[str] | None = None
 ) -> list[dict[str, str]]:
+    """Advance ``latest-tag`` submodules to their newest stable remote tag.
+
+    Also updates the plugin's JSON ``submodule_pin_file`` (when configured and
+    present) with the new ``ref`` and ``commit`` values keyed by submodule
+    basename.
+
+    Args:
+        repo: Path to the parent plugin repository.
+        plugin: Plugin configuration dictionary.
+        paths: Optional explicit list of submodule paths to refresh; when
+            ``None``, discovers all submodules configured with ``latest-tag``.
+
+    Returns:
+        List of update dictionaries (``path``, ``ref``, ``commit``) for each
+        submodule that moved.
+
+    Raises:
+        GovernorError: If ``submodule_pin_file`` contains invalid JSON or a
+            target submodule has local modifications.
+    """
     if not (repo / ".gitmodules").is_file():
         return []
     if paths is None:
@@ -420,6 +705,17 @@ def refresh_latest_tag_submodules(
 
 
 def update_submodules(repo: Path, plugin: dict[str, Any]) -> None:
+    """Sync and update non-pinned submodules in ``repo`` per policy.
+
+    Submodules with policy ``"HEAD"`` are updated via ``git submodule update
+    --remote --merge``; submodules with policy ``"latest-tag"`` are advanced via
+    ``refresh_latest_tag_submodules``; skipped or pinned submodules are left
+    untouched.
+
+    Args:
+        repo: Path to the parent plugin repository.
+        plugin: Plugin configuration dictionary.
+    """
     if not (repo / ".gitmodules").is_file():
         return
     paths: list[str] = []
@@ -447,6 +743,12 @@ def update_submodules(repo: Path, plugin: dict[str, Any]) -> None:
 
 
 def ensure_git_excludes(repo: Path, paths: list[str]) -> None:
+    """Append generated paths to a repository's local ``.git/info/exclude`` file.
+
+    Args:
+        repo: Path to the local Git repository.
+        paths: Relative paths inside ``repo`` to exclude from ``git status``.
+    """
     git_dir_value = git_output(repo, "rev-parse", "--git-dir").strip()
     git_dir = Path(git_dir_value)
     if not git_dir.is_absolute():
@@ -466,6 +768,11 @@ def ensure_git_excludes(repo: Path, paths: list[str]) -> None:
 
 
 def remove_path(path: Path) -> None:
+    """Delete a file, symlink, or directory tree if present.
+
+    Args:
+        path: Filesystem path to remove.
+    """
     if path.is_symlink() or path.is_file():
         path.unlink()
     elif path.is_dir():
@@ -473,6 +780,16 @@ def remove_path(path: Path) -> None:
 
 
 def remove_generated_paths(repo: Path, paths: list[str], plugins_root: Path) -> None:
+    """Delete configured generated artifact paths inside a plugin repository.
+
+    Args:
+        repo: Path to the plugin Git repository.
+        paths: Relative paths inside ``repo`` listed in ``generated_paths``.
+        plugins_root: Canonical root directory bounding all path resolutions.
+
+    Raises:
+        GovernorError: If any generated path escapes ``plugins_root``.
+    """
     for value in paths:
         target = relative_path(repo, value, "Generated plugin artifact", plugins_root)
         if not target.exists() and not target.is_symlink():
@@ -481,21 +798,63 @@ def remove_generated_paths(repo: Path, paths: list[str], plugins_root: Path) -> 
 
 
 def assert_clean_repo(repo: Path) -> None:
+    """Verify that ``repo`` has no modified or untracked files.
+
+    Args:
+        repo: Path to the local Git repository.
+
+    Raises:
+        GovernorError: If ``git status --porcelain=v1`` reports any changes.
+    """
     status = git_output(repo, "status", "--porcelain=v1", "--untracked-files=all")
     if status.strip():
         raise GovernorError(f"Refusing to update a modified plugin checkout at {repo}:\n{status}")
 
 
 def repo_directory(plugin: dict[str, Any], plugins_root: Path) -> Path:
+    """Resolve a plugin's canonical Git checkout directory inside ``plugins_root``.
+
+    Args:
+        plugin: Plugin configuration dictionary.
+        plugins_root: Canonical plugins root directory.
+
+    Returns:
+        Resolved ``Path`` to the plugin checkout directory.
+
+    Raises:
+        GovernorError: If ``directory`` escapes ``plugins_root``.
+    """
     return relative_path(plugins_root, plugin["directory"], "Plugin checkout", plugins_root)
 
 
 def package_directory(plugin: dict[str, Any], plugins_root: Path) -> Path:
+    """Resolve a plugin's package directory inside its checkout and ``plugins_root``.
+
+    Args:
+        plugin: Plugin configuration dictionary.
+        plugins_root: Canonical plugins root directory.
+
+    Returns:
+        Resolved ``Path`` to the plugin package directory.
+
+    Raises:
+        GovernorError: If ``package_path`` escapes ``plugins_root``.
+    """
     repo = repo_directory(plugin, plugins_root)
     return relative_path(repo, plugin.get("package_path", "."), "Plugin package", plugins_root)
 
 
 def sync_state(repo: Path, branch: str) -> dict[str, Any]:
+    """Classify local and remote Git synchronization state for ``repo``.
+
+    Args:
+        repo: Path to the local Git repository.
+        branch: Default branch name tracked on ``origin``.
+
+    Returns:
+        Dictionary with keys ``ahead``, ``behind``, ``dirty``, ``unpushed_tags``,
+        ``local_work``, and ``diverged``.
+    """
     counts = git_output(
         repo, "rev-list", "--left-right", "--count", f"HEAD...origin/{branch}", check=False
     ).split()
@@ -526,6 +885,21 @@ def publish_local_changes(
     no_push: bool,
     interactive: bool | None,
 ) -> dict[str, Any]:
+    """Prompt or auto-confirm committing, semver-tagging, and pushing local work.
+
+    Args:
+        plugin: Plugin configuration dictionary.
+        repo: Path to the plugin Git checkout.
+        report: Mutable sync report dictionary updated with ``action`` and ``tag``.
+        state: Sync classification returned by ``sync_state``.
+        auto_confirm: Publish without prompting when ``True``.
+        no_push: Report pending local work without mutating Git state.
+        interactive: Explicit TTY override used in tests, or ``None`` to inspect
+            ``sys.stdin`` and ``sys.stdout``.
+
+    Returns:
+        Updated sync ``report`` dictionary.
+    """
     dirty = state["dirty"]
     ahead = state["ahead"]
     unpushed_tags = state["unpushed_tags"]
@@ -604,6 +978,29 @@ def clone_or_update_plugin(
     no_push: bool = False,
     interactive: bool | None = None,
 ) -> dict[str, Any]:
+    """Clone or two-way synchronize a single plugin checkout under ``plugins_root``.
+
+    Verifies the ``origin`` remote, excludes and cleans generated paths, switches
+    to the remote default branch, updates or refreshes submodules, fast-forwards
+    clean remote-ahead checkouts, skips diverged or blocked checkouts, and
+    delegates clean local work to ``publish_local_changes``.
+
+    Args:
+        plugin: Plugin configuration dictionary.
+        plugins_root: Canonical plugins root directory.
+        do_update_submodules: Advance ``HEAD``-policy submodules when ``True``.
+        auto_confirm: Auto-confirm local change publishing when ``True``.
+        no_push: Report local work without committing, tagging, or pushing.
+        interactive: Optional explicit TTY flag for prompting.
+
+    Returns:
+        Status report dictionary containing ``id``, ``repo``, ``status``,
+        ``action``, and state-specific counters.
+
+    Raises:
+        GovernorError: If the checkout path is a symlink, lacks ``.git``, or has
+            an unexpected ``origin`` remote URL.
+    """
     plugins_root.mkdir(parents=True, exist_ok=True)
     repo = repo_directory(plugin, plugins_root)
     if repo.is_symlink():
@@ -697,6 +1094,23 @@ def clone_or_update_plugin(
 
 
 def ensure_symlink(link_path: Path, target_path: Path, *, force: bool = False) -> str:
+    """Create or repair a symlink at ``link_path`` pointing to ``target_path``.
+
+    Refuses to overwrite an existing non-symlink file or directory unless
+    ``force`` is ``True``.
+
+    Args:
+        link_path: Symlink destination path.
+        target_path: Existing target path the symlink should reference.
+        force: Replace non-symlink paths at ``link_path`` when ``True``.
+
+    Returns:
+        One of ``"ok"``, ``"updated"``, or ``"created"``.
+
+    Raises:
+        GovernorError: If ``target_path`` does not exist or ``link_path`` is a
+            non-symlink path and ``force`` is ``False``.
+    """
     target = target_path.expanduser().resolve()
     if not target.exists():
         raise GovernorError(f"Cannot create symlink {link_path}: target does not exist ({target})")
@@ -718,6 +1132,19 @@ def ensure_symlink(link_path: Path, target_path: Path, *, force: bool = False) -
 
 
 def link_harnesses(config: dict[str, Any], *, force: bool = False) -> dict[str, list[str]]:
+    """Create or repair symlinks for all enabled symlink-based harnesses.
+
+    Handles both package-level ``symlink`` harnesses (Hermes, Antigravity CLI)
+    and per-skill ``skill-symlink`` harnesses (Antigravity IDE), removing
+    configured ``remove_obsolete_links`` and plugin ``legacy_ids``.
+
+    Args:
+        config: Validated Governor configuration dictionary.
+        force: Replace non-symlink paths and legacy directories when ``True``.
+
+    Returns:
+        Mapping from harness name to a list of human-readable link actions.
+    """
     plugins_root = resolve_plugins_root(config)
     harnesses = config.get("harnesses", {})
     report: dict[str, list[str]] = {}
@@ -776,7 +1203,17 @@ def _indent_width(line: str) -> int:
 
 
 def cleanup_hermes_config(config_file: Path, legacy_ids: set[str]) -> list[str]:
-    """Remove obsolete plugin ids from Hermes plugins.enabled/disabled lists."""
+    """Remove obsolete plugin ids from Hermes ``plugins.enabled``/``disabled`` lists.
+
+    Preserves comments, formatting, and all unrelated sections in ``config.yaml``.
+
+    Args:
+        config_file: Path to the Hermes ``config.yaml`` file.
+        legacy_ids: Set of former plugin ids to prune.
+
+    Returns:
+        List of human-readable cleanup action strings.
+    """
     if not legacy_ids or not config_file.is_file():
         return []
     lines = config_file.read_text(encoding="utf-8").splitlines(keepends=True)
@@ -850,13 +1287,13 @@ def _rewrite_pi_filter(
             if part == legacy:
                 replacements[part] = plugin_id
                 break
-            if part.startswith(legacy + "-") or part.startswith(legacy + "."):
+            if part.startswith((legacy + "-", legacy + ".")):
                 replacements[part] = plugin_id + part[len(legacy):]
                 break
     if not replacements:
         return value, None
     new_raw = "/".join(replacements.get(part, part) for part in parts)
-    target_rel = new_raw[2:] if new_raw.startswith("./") else new_raw
+    target_rel = new_raw.removeprefix("./")
     if not (package / target_rel).exists():
         return value, None
     new_value = prefix + new_raw
@@ -866,7 +1303,22 @@ def _rewrite_pi_filter(
 def cleanup_pi_metadata(
     config: dict[str, Any], hcfg: dict[str, Any], plugins_root: Path
 ) -> list[str]:
-    """Rewrite legacy plugin path components in Pi per-package filters."""
+    """Rewrite legacy plugin path components in Pi per-package filters.
+
+    Updates matching ``skills`` and ``extensions`` filter strings in
+    ``settings.json`` only when the rewritten target exists under the package.
+
+    Args:
+        config: Validated Governor configuration dictionary.
+        hcfg: Pi harness configuration table.
+        plugins_root: Canonical plugins root directory.
+
+    Returns:
+        List of human-readable filter rewrite actions.
+
+    Raises:
+        GovernorError: If Pi ``settings.json`` contains invalid JSON.
+    """
     agent_dir = expand_path(hcfg.get("agent_dir", "$HOME/.pi/agent"))
     settings_path = agent_dir / "settings.json"
     if not settings_path.is_file():
@@ -918,7 +1370,18 @@ def cleanup_pi_metadata(
 def cleanup_antigravity_metadata(
     hcfg: dict[str, Any], legacy_ids: set[str]
 ) -> list[str]:
-    """Remove obsolete plugin entries from Antigravity CLI's config.json."""
+    """Remove obsolete plugin entries from Antigravity CLI's ``config.json``.
+
+    Args:
+        hcfg: Antigravity CLI harness configuration table.
+        legacy_ids: Set of former plugin ids to delete from ``plugins``.
+
+    Returns:
+        List of human-readable cleanup actions.
+
+    Raises:
+        GovernorError: If Antigravity ``config.json`` contains invalid JSON.
+    """
     if not legacy_ids:
         return []
     config_path = (
@@ -983,7 +1446,25 @@ def _split_toml_blocks(text: str) -> list[dict[str, Any]]:
 def cleanup_codex_metadata(
     config: dict[str, Any], hcfg: dict[str, Any], legacy_ids: set[str]
 ) -> list[str]:
-    """Remove obsolete Codex plugin tables, marketplaces, caches, and catalogs."""
+    """Remove obsolete Codex plugin tables, marketplaces, caches, and catalogs.
+
+    Rewrites ``config.toml`` conservatively (validating the output with
+    ``tomllib.loads`` before writing), removes retired marketplace and legacy
+    plugin caches under ``plugins/cache/``, and deletes matching local
+    ``marketplace.json`` catalogs.
+
+    Args:
+        config: Validated Governor configuration dictionary.
+        hcfg: Codex harness configuration table.
+        legacy_ids: Set of former plugin ids to prune.
+
+    Returns:
+        List of human-readable cleanup actions.
+
+    Raises:
+        GovernorError: If the rewritten Codex ``config.toml`` fails TOML
+            validation.
+    """
     obsolete_marketplaces = set(hcfg.get("obsolete_marketplaces", []))
     if not legacy_ids and not obsolete_marketplaces:
         return []
@@ -1081,7 +1562,17 @@ def cleanup_codex_metadata(
 
 
 def cleanup_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
-    """Remove obsolete harness registration metadata left by plugin renames."""
+    """Remove obsolete harness registration metadata left by plugin renames.
+
+    Dispatches per-harness metadata cleanup across all enabled harnesses using
+    aggregated plugin ``legacy_ids`` and Codex ``obsolete_marketplaces``.
+
+    Args:
+        config: Validated Governor configuration dictionary.
+
+    Returns:
+        Mapping from enabled harness name to its list of cleanup actions.
+    """
     plugins_root = resolve_plugins_root(config)
     legacy_ids: set[str] = set()
     for plugin in config.get("plugins", []):
@@ -1110,6 +1601,20 @@ def cleanup_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
 
 
 def manifest_file(package: Path) -> Path:
+    """Locate the plugin manifest JSON file within ``package``.
+
+    Checks ``plugin.json``, ``.codex-plugin/plugin.json``, and
+    ``.claude-plugin/plugin.json`` in priority order.
+
+    Args:
+        package: Path to the plugin package directory.
+
+    Returns:
+        Path to the discovered manifest file.
+
+    Raises:
+        GovernorError: If no supported manifest file exists in ``package``.
+    """
     for relative in ("plugin.json", ".codex-plugin/plugin.json", ".claude-plugin/plugin.json"):
         candidate = package / relative
         if candidate.is_file():
@@ -1118,6 +1623,17 @@ def manifest_file(package: Path) -> Path:
 
 
 def read_plugin_manifest(package: Path) -> dict[str, Any]:
+    """Read and parse the JSON plugin manifest for ``package``.
+
+    Args:
+        package: Path to the plugin package directory.
+
+    Returns:
+        Parsed manifest dictionary.
+
+    Raises:
+        GovernorError: If the manifest is missing or contains invalid JSON.
+    """
     path = manifest_file(package)
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -1126,6 +1642,21 @@ def read_plugin_manifest(package: Path) -> dict[str, Any]:
 
 
 def verify_plugin_structure(plugin: dict[str, Any], plugins_root: Path) -> int:
+    """Validate a plugin package's manifest, required files, skills, and binaries.
+
+    Skips verification and returns ``0`` for ``manage_only`` repositories.
+
+    Args:
+        plugin: Plugin configuration dictionary.
+        plugins_root: Canonical plugins root directory.
+
+    Returns:
+        Number of discovered ``SKILL.md`` files inside the plugin package.
+
+    Raises:
+        GovernorError: If the package directory, manifest id, required files,
+            skills tree, or runtime commands fail validation.
+    """
     if plugin.get("manage_only"):
         return 0
     package = package_directory(plugin, plugins_root)
@@ -1159,6 +1690,20 @@ def verify_plugin_structure(plugin: dict[str, Any], plugins_root: Path) -> int:
 
 
 def run_manifest_commands(commands: list[Any], repo: Path, plugins_root: Path) -> None:
+    """Execute configured verify or build command entries for a plugin.
+
+    Each entry may be an ``argv`` list or a mapping with ``argv``, optional
+    ``cwd``, and optional ``expect_stdout`` or ``expect_stdout_regex`` checks.
+
+    Args:
+        commands: Sequence of command definitions from the manifest.
+        repo: Path to the plugin repository root.
+        plugins_root: Canonical plugins root directory bounding ``cwd``.
+
+    Raises:
+        GovernorError: If a command entry is empty, fails execution, or does not
+            match ``expect_stdout`` / ``expect_stdout_regex``.
+    """
     for entry in commands:
         expect_stdout: str | None = None
         expect_stdout_regex: str | None = None
@@ -1194,6 +1739,20 @@ def run_manifest_commands(commands: list[Any], repo: Path, plugins_root: Path) -
 
 
 def prepare_plugin(plugin: dict[str, Any], plugins_root: Path) -> None:
+    """Run build, verification, and package preparation steps for a plugin.
+
+    For non-pnpm plugins, runs ``verify_commands`` and removes configured
+    ``generated_paths``. For pnpm plugins, imports/installs dependencies, runs
+    verify and build commands, copies declared build outputs into the package
+    directory, and runs ``package_commands``.
+
+    Args:
+        plugin: Plugin configuration dictionary.
+        plugins_root: Canonical plugins root directory.
+
+    Raises:
+        GovernorError: If any build input, lockfile, or command step fails.
+    """
     repo = repo_directory(plugin, plugins_root)
     pnpm = plugin.get("pnpm")
     if not pnpm:
@@ -1231,11 +1790,29 @@ def prepare_plugin(plugin: dict[str, Any], plugins_root: Path) -> None:
 
 
 def expand_plugin_vars(items: list[str], package_dir: Path) -> list[str]:
+    """Replace ``${PLUGIN_ROOT}`` placeholders with the resolved package path.
+
+    Args:
+        items: List of argument or path strings.
+        package_dir: Path to the plugin package directory.
+
+    Returns:
+        New list with ``${PLUGIN_ROOT}`` substituted.
+    """
     root_str = str(package_dir.resolve())
     return [item.replace("${PLUGIN_ROOT}", root_str) for item in items]
 
 
 def parse_hermes_enabled(plain_output: str, plugin_id: str) -> bool:
+    """Check whether ``plugin_id`` is marked enabled in ``hermes plugins list``.
+
+    Args:
+        plain_output: Raw stdout from ``hermes plugins list --plain --no-bundled``.
+        plugin_id: Plugin identifier to match.
+
+    Returns:
+        ``True`` if the plugin row reports an enabled status, ``False`` otherwise.
+    """
     for line in plain_output.splitlines():
         cols = line.strip().split()
         if not cols:
@@ -1249,6 +1826,15 @@ def parse_hermes_enabled(plain_output: str, plugin_id: str) -> bool:
 
 
 def is_pi_package_installed(agent_dir: Path, package_dir: Path) -> bool:
+    """Check whether ``package_dir`` is registered in Pi's ``settings.json``.
+
+    Args:
+        agent_dir: Path to Pi's agent directory (for example ``~/.pi/agent``).
+        package_dir: Path to the local plugin package directory.
+
+    Returns:
+        ``True`` if a package entry resolves to ``package_dir``, else ``False``.
+    """
     settings_path = agent_dir / "settings.json"
     if not settings_path.is_file():
         return False
@@ -1275,6 +1861,18 @@ def is_pi_mcp_installed(
     args: list[str] | None = None,
     cwd: str | None = None,
 ) -> bool:
+    """Check whether a matching MCP server entry exists in Pi's ``mcp.json``.
+
+    Args:
+        agent_dir: Path to Pi's agent directory.
+        server_name: Key under ``mcpServers`` to inspect.
+        command: Optional expected executable string.
+        args: Optional expected argument vector.
+        cwd: Optional expected working directory string.
+
+    Returns:
+        ``True`` if ``server_name`` exists and matches all supplied constraints.
+    """
     mcp_path = agent_dir / "mcp.json"
     if not mcp_path.is_file():
         return False
@@ -1289,12 +1887,21 @@ def is_pi_mcp_installed(
         return False
     if args is not None and entry.get("args") != args:
         return False
-    if cwd is not None and entry.get("cwd") != cwd:
-        return False
-    return True
+    return not (cwd is not None and entry.get("cwd") != cwd)
 
 
 def codex_catalog_document(config: dict[str, Any]) -> dict[str, Any]:
+    """Build the local Codex ``marketplace.json`` catalog document.
+
+    Includes all non-``manage_only`` plugins targeting ``"codex"`` with local
+    paths relative to ``plugins_root``.
+
+    Args:
+        config: Validated Governor configuration dictionary.
+
+    Returns:
+        JSON-serializable Codex marketplace catalog dictionary.
+    """
     plugins_root = resolve_plugins_root(config)
     codex_cfg = config.get("harnesses", {}).get("codex", {})
     marketplace_name = codex_cfg.get("marketplace_name", "local-governor")
@@ -1321,6 +1928,14 @@ def codex_catalog_document(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def write_codex_catalog(config: dict[str, Any]) -> Path:
+    """Atomically write the Codex ``marketplace.json`` catalog under ``plugins_root``.
+
+    Args:
+        config: Validated Governor configuration dictionary.
+
+    Returns:
+        Path to the written ``marketplace.json`` file.
+    """
     plugins_root = resolve_plugins_root(config)
     target = plugins_root / ".agents" / "plugins" / "marketplace.json"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1338,6 +1953,19 @@ def is_codex_plugin_installed(
     marketplace: str | None = None,
     version: str | None = None,
 ) -> bool:
+    """Check whether a Codex plugin selector is enabled and cached at ``version``.
+
+    Args:
+        codex_home: Path to the Codex home directory (for example ``~/.codex``).
+        selector: Codex plugin selector (``<plugin_id>@<marketplace>``).
+        plugin_id: Optional plugin id used to verify the versioned cache folder.
+        marketplace: Optional marketplace name for cache verification.
+        version: Optional manifest version string for cache verification.
+
+    Returns:
+        ``True`` if the plugin is enabled in ``config.toml`` and (when version
+        metadata is supplied) its versioned cache directory exists.
+    """
     config_path = codex_home / "config.toml"
     if not config_path.is_file():
         return False
@@ -1354,6 +1982,18 @@ def is_codex_plugin_installed(
 
 
 def install_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
+    """Install or enable configured plugins across all available harness CLIs.
+
+    Reconciles Hermes, Pi Coder (packages and optional MCP servers), Codex
+    (local marketplace catalog and plugin snapshots), and Antigravity CLI.
+
+    Args:
+        config: Validated Governor configuration dictionary.
+
+    Returns:
+        Mapping from harness name to a list of installation/enablement status
+        messages.
+    """
     plugins_root = resolve_plugins_root(config)
     harnesses = config.get("harnesses", {})
     summary: dict[str, list[str]] = {}
@@ -1465,6 +2105,11 @@ def install_harnesses(config: dict[str, Any]) -> dict[str, list[str]]:
 
 
 def print_status(config: dict[str, Any]) -> None:
+    """Print each managed plugin's HEAD commit, package path, and submodule drift.
+
+    Args:
+        config: Validated Governor configuration dictionary.
+    """
     plugins_root = resolve_plugins_root(config)
     print(f"Governor plugins_root: {plugins_root}")
     for plugin in config.get("plugins", []):
@@ -1478,6 +2123,16 @@ def print_status(config: dict[str, Any]) -> None:
 
 
 def verify_all(config: dict[str, Any], *, run_tests: bool = True) -> None:
+    """Verify structure, submodules, and optional test commands for all plugins.
+
+    Args:
+        config: Validated Governor configuration dictionary.
+        run_tests: Execute each plugin's ``verify_commands`` when ``True``.
+
+    Raises:
+        GovernorError: If any plugin structure check, submodule invariant, or
+            verify command fails.
+    """
     plugins_root = resolve_plugins_root(config)
     for plugin in config.get("plugins", []):
         repo = repo_directory(plugin, plugins_root)
@@ -1505,6 +2160,12 @@ def verify_all(config: dict[str, Any], *, run_tests: bool = True) -> None:
 
 
 def make_parser() -> argparse.ArgumentParser:
+    """Construct the top-level ``governor`` CLI argument parser.
+
+    Returns:
+        Configured ``argparse.ArgumentParser`` with ``status``, ``cleanup``,
+        ``sync``, ``link``, ``deploy``, and ``verify`` subcommands.
+    """
     parser = argparse.ArgumentParser(
         prog="governor",
         description="Governor: centralized multi-harness plugin & submodule manager.",
@@ -1534,6 +2195,14 @@ def make_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the Governor CLI entrypoint.
+
+    Args:
+        argv: Optional argument list; defaults to ``sys.argv[1:]`` when ``None``.
+
+    Returns:
+        Process exit code (``0`` on success, ``1`` on ``GovernorError``).
+    """
     args = make_parser().parse_args(argv)
     try:
         config = load_config(args.config)
