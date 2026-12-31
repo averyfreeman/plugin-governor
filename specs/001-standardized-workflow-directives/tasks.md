@@ -24,6 +24,6 @@
 **Blocked by:** Task 1
 **GitHub Issue:** #2
 
-- [ ] **Step 1: Add contract test in `test_governor.py` verifying `AGENTS.md`, `.gitignore`, and `specs/001-standardized-workflow-directives/`**
-- [ ] **Step 2: Run `python3 -m unittest discover -s . -p 'test_*.py' -v` to confirm green**
-- [ ] **Step 3: Commit atomically referencing `#2`**
+- [x] **Step 1: Add contract test in `test_governor.py` verifying `AGENTS.md`, `.gitignore`, and `specs/001-standardized-workflow-directives/`**
+- [x] **Step 2: Run `python3 -m unittest discover -s . -p 'test_*.py' -v` to confirm green**
+- [x] **Step 3: Commit atomically referencing `#2`**

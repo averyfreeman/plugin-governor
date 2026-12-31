@@ -914,5 +914,23 @@ class GovernorSyncTests(unittest.TestCase):
                 )
 
 
+class GovernorWorkflowContractTests(unittest.TestCase):
+    def test_standardized_agents_gitignore_and_spec_present(self):
+        repo_root = Path(__file__).resolve().parent
+        agents = (repo_root / "AGENTS.md").read_text(encoding="utf-8")
+        for heading in (
+            "## Core Architecture & Vocabulary",
+            "## Toolchain & Verification Gates",
+            "## Mandatory Task, Worktree, Merge & Semver Release Workflow",
+        ):
+            self.assertIn(heading, agents)
+        gitignore = (repo_root / ".gitignore").read_text(encoding="utf-8").splitlines()
+        for entry in (".worktrees/", ".task-runner/", "governor.toml"):
+            self.assertIn(entry, gitignore)
+        spec_dir = repo_root / "specs" / "001-standardized-workflow-directives"
+        self.assertTrue((spec_dir / "spec.md").is_file())
+        self.assertTrue((spec_dir / "tasks.md").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
