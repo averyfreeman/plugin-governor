@@ -931,6 +931,33 @@ class GovernorWorkflowContractTests(unittest.TestCase):
         self.assertTrue((spec_dir / "spec.md").is_file())
         self.assertTrue((spec_dir / "tasks.md").is_file())
 
+    def test_docs_site_blueprint_context_and_docstrings_contract(self):
+        import ast
+
+        repo_root = Path(__file__).resolve().parent
+        context_md = repo_root / "CONTEXT.md"
+        blueprint_md = repo_root / "docs" / "blueprints" / "README.md"
+        astro_cfg = repo_root / "site" / "astro.config.mjs"
+        self.assertTrue(context_md.is_file(), "CONTEXT.md must exist")
+        self.assertTrue(blueprint_md.is_file(), "docs/blueprints/README.md must exist")
+        self.assertTrue(astro_cfg.is_file(), "site/astro.config.mjs must exist")
+
+        astro_text = astro_cfg.read_text(encoding="utf-8")
+        self.assertIn("https://averyfreeman.github.io", astro_text)
+        self.assertIn("/plugin-governor", astro_text)
+        self.assertIn("passthroughImageService", astro_text)
+
+        tree = ast.parse((repo_root / "governor.py").read_text(encoding="utf-8"))
+        public_nodes = [
+            node
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and not node.name.startswith("_")
+        ]
+        self.assertGreaterEqual(len(public_nodes), 61)
+        missing = [node.name for node in public_nodes if not ast.get_docstring(node)]
+        self.assertEqual(missing, [], f"Public symbols missing docstrings: {missing}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,50 @@
+---
+title: Governor
+description: Centralized multi-harness plugin, symlink, and Git submodule manager for locally developed coding-agent plugins.
+template: splash
+hero:
+  tagline: One canonical Git checkout per plugin. Safe symlinks, submodule pins, legacy cleanup, and zero third-party Python dependencies.
+  image:
+    file: ../../assets/hero.png
+    alt: Governor multi-harness plugin manager illustration
+  actions:
+    - text: Getting Started
+      link: /plugin-governor/guides/getting-started/
+      icon: right-arrow
+      variant: primary
+    - text: Watch Terminal Demo
+      link: /plugin-governor/guides/demo/
+      icon: laptop
+      variant: secondary
+    - text: Python API Reference
+      link: /plugin-governor/reference/api/
+      icon: open-book
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+## Why Governor?
+
+Running multiple AI coding harnesses on one workstation usually leads to duplicate clones, broken symlinks, and stale Git submodules. Governor solves this with four rules:
+
+<CardGrid stagger>
+  <Card title="One Canonical Source Tree" icon="github">
+    Every plugin lives once under <code>$HOME/.agents/plugins/&lt;directory&gt;</code> and follows its remote default branch. <code>governor sync</code> detects local edits, remote-ahead commits, and diverged branches safely.
+  </Card>
+  <Card title="Declarative TOML or JSON" icon="setting">
+    Declare plugins, <code>manage_only</code> repositories, submodule policies, build and verify commands, and target harnesses in a gitignored <code>governor.toml</code>.
+  </Card>
+  <Card title="Submodule Pin Awareness" icon="list-format">
+    Inspect <code>.gitmodules</code> drift with <code>governor status</code>, skip frozen modules, or auto-refresh <code>latest-tag</code> submodules and JSON pin files during <code>governor sync</code>.
+  </Card>
+  <Card title="Safe Links & Legacy Cleanup" icon="approve-check">
+    Project packages into Hermes, Pi Coder, Codex, Antigravity CLI, and optional Antigravity IDE without duplicating <code>SKILL.md</code> files, and prune renamed plugin metadata with <code>governor cleanup</code>.
+  </Card>
+</CardGrid>
+
+## Companion Ecosystem
+
+- [spec-bbq](https://github.com/averyfreeman/spec-bbq): Spec-driven planning, domain modeling, code review, and branch workflows.
+- [spit-roast](https://github.com/averyfreeman/spit-roast): Polyglot docstring generation, Astro Starlight docs sites, and deterministic terminal demos.
+- [task-runner](https://github.com/averyfreeman/task-runner): Persistent local task queue for vertical-slice implementation plans.
