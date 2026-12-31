@@ -5,4 +5,7 @@ __pycache__/
 .tokensave/
 .worktrees/
 governor.toml
+site/node_modules/
+site/dist/
+site/.astro/
 .DS_Store
