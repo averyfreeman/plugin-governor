@@ -1,5 +1,8 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.task-runner/
+.tokensave/
+.worktrees/
 governor.toml
 .DS_Store
