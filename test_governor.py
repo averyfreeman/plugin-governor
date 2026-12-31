@@ -639,7 +639,7 @@ def run_git(repo: Path, *args: str) -> str:
 
 def init_git_repo(path: Path, *, bare: bool = False) -> Path:
     path.mkdir(parents=True, exist_ok=True)
-    args = ["init", "--bare"] if bare else ["init", "-b", "main"]
+    args = ["init", "--bare", "-b", "main"] if bare else ["init", "-b", "main"]
     subprocess.run(["git", *args, str(path)], check=True, capture_output=True, text=True)
     if not bare:
         run_git(path, "config", "user.email", "test@example.com")
@@ -699,6 +699,8 @@ class GovernorSyncTests(unittest.TestCase):
             plugin, plugins_root = sync_test_plugin(origin, root)
             governor.clone_or_update_plugin(plugin, plugins_root)
             repo = plugins_root / "demo"
+            run_git(repo, "config", "user.email", "test@example.com")
+            run_git(repo, "config", "user.name", "Test User")
             (repo / "local.txt").write_text("local\n", encoding="utf-8")
             with mock.patch("builtins.input", return_value="y"):
                 report = governor.clone_or_update_plugin(plugin, plugins_root, interactive=True)
@@ -738,6 +740,8 @@ class GovernorSyncTests(unittest.TestCase):
             plugin, plugins_root = sync_test_plugin(origin, root)
             governor.clone_or_update_plugin(plugin, plugins_root)
             repo = plugins_root / "demo"
+            run_git(repo, "config", "user.email", "test@example.com")
+            run_git(repo, "config", "user.name", "Test User")
             (repo / "local.txt").write_text("local\n", encoding="utf-8")
             run_git(repo, "add", "-A")
             run_git(repo, "commit", "-m", "feat: local change")
